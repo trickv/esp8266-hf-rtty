@@ -297,6 +297,99 @@ Well inside what any demodulator tolerates. If it ever needs to be smaller, the
 608/629-word pair from `dds_search.py` has near-equal periods (243/252 µs) and
 halves the worst case, at the cost of a slightly worse shift (169.963 Hz).
 
+## Milestone 3 result — 45.45 baud ITA2 RTTY, self-decoded
+
+Transmits `DE KD9PRC TEST` on repeat. Decoded from our own capture with
+`tools/rtty_decode.py`: **100 good frames, 0 bad, 100.0% clean.**
+
+    DE KD9PRC TEST
+    DE KD9PRC TEST
+    DE KD9PRC TEST
+    DE KD9PRC TEST
+
+### The timebase is the half-bit, not the bit
+
+RTTY framing is 1 start + 5 data + **1.5** stop = 7.5 bit times per character.
+Nothing divides evenly at bit resolution, so the modulator counts half-bits:
+27500 words = 11.00015 ms, i.e. 45.45394 baud. That is **0 ppm** from the
+22.000 ms standard bit, and a character lands on exactly 165.00 ms.
+
+The whole repeating transmission is precomputed at boot into one entry per
+half-bit (`g_stream`, 540 entries = 5.94 s), so the ISR is a table lookup and
+an index bump — no character state machine at interrupt time.
+
+### Bit order is defined once, in a form that cannot be misread
+
+Every ITA2 reference writes codes as strings like `A = 00011`, which is
+ambiguous: is that MSB-first or transmission order? Both tables here are
+instead indexed by the 5-bit code **assembled with the first-transmitted bit as
+the LSB**, so the transmitter just shifts the index out LSB-first and the
+receiver reassembles it the same way. There is no reinterpretation step to get
+backwards.
+
+The transmitter and decoder each carry their own copy of that table, and a
+disagreement would be silent — plausible-looking wrong letters, not an error.
+So `tools/check_ita2.py` parses the C tables straight out of `main.cpp`,
+compares them entry-by-entry against the Python ones, round-trips the beacon
+text, and predicts the half-bit stream length. It predicted 540; the firmware
+printed 540. (Its C parser cannot just split the table on commas — one of the
+FIGURES entries *is* a comma.)
+
+### Asynchronous framing makes the 1.5 stop bits a non-problem
+
+The decoder does what a teleprinter does: hunt for a mark→space falling edge,
+sample the five data bits at fixed offsets from *that edge*, check the stop
+element, then resync on the next edge. Because every character re-establishes
+its own timing, nothing needs to divide evenly and clock drift cannot
+accumulate across a transmission.
+
+### Bug: rail auto-detection on a modulated signal
+
+First decode attempt returned garbage, because rail detection reported a
+314 Hz shift instead of 170. The detector was taking one FFT over the whole
+20 s capture — 0.05 Hz bins. But the rails are keyed at 45 baud and therefore
+smeared across ~90 Hz, so no single fine bin stands above the noise and "the
+two strongest bins" were simply noise peaks. Fixed by averaging ~0.2 s
+periodograms (~5 Hz bins) so each rail integrates into an obvious hump, plus a
+sanity check that rejects a detection whose spacing is more than 30% off the
+expected shift rather than silently demodulating whatever won.
+
+This is the same lesson as the milestone-2 comb, in a different disguise:
+**match the analysis bandwidth to the modulation, not to the frequency
+precision you wish you had.**
+
+## Coupling regression — and how to tell it apart from a firmware fault
+
+Partway through, the 28 MHz signal vanished from the SDR entirely: no carrier,
+not even during the ~2 s idle-mark gaps, peaks wandering randomly at noise
+level. Serial said the firmware was healthy (stream advancing, `miss=0`), but
+that only proves the CPU is running, not that RF is leaving the pin.
+
+The discriminator was the **`FBIT − f` image at 51.9 MHz**, which was still
+there at 25.0 dB SNR and frequency-stable to a hertz. That splits the two
+hypotheses cleanly:
+
+| | fundamental 28.1 MHz | image 51.9 MHz |
+|---|---|---|
+| milestone 1 | 32.8 dB | 33.6 dB |
+| after regression | absent (~0 dB) | 25.0 dB |
+
+RF is unambiguously being generated and radiated — the 28 MHz *coupling path*
+lost ~30 dB while the 52 MHz path lost only ~8 dB. A strongly frequency-
+selective change like that is a physical one: something connected to or moved
+near the receiver's antenna port. A short whip is a far worse match at 28 MHz
+than at 52 MHz, so plugging one in can easily cost 20–30 dB at 10 m while
+barely touching 6 m.
+
+Milestone 3 was verified through the image, which carries the identical
+bitstream — spectrally inverted, since `FBIT − f` maps the higher rail to the
+lower one. The decoder's polarity search picked `inverted` on its own, which is
+a nice independent confirmation that the signal really is the image and not
+something else.
+
+**When a signal disappears, check a harmonic or image before suspecting the
+firmware.** It separates "not transmitting" from "not coupling" in one capture.
+
 ## Why the signal is invisible on a normal waterfall (RBW)
 
 This one cost real confusion, so it is worth stating plainly: **a 33 dB SNR
