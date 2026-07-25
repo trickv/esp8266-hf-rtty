@@ -97,6 +97,13 @@ def main():
                     help="search window around each target, Hz")
     ap.add_argument("--file", help="analyse an existing IQ file, skip capture")
     ap.add_argument("--keep", help="write the IQ capture here and keep it")
+    ap.add_argument("--top", type=int, default=0,
+                    help="also list the N strongest lines in the averaged "
+                         "spectrum (use this to see both FSK rails)")
+    ap.add_argument("--top-span", type=float, default=1500,
+                    help="window around the target centre for --top, Hz")
+    ap.add_argument("--top-sep", type=float, default=8.0,
+                    help="minimum separation between reported peaks, Hz")
     args = ap.parse_args()
 
     span_centre = (min(args.targets) + max(args.targets)) / 2
@@ -120,13 +127,21 @@ def main():
 
     best = {t: (-999, None) for t in args.targets}
     noise_ref = []
+    psum = None      # incoherently averaged power spectrum, for --top
+    freqs = None
     t = args.skip
     for block in iq_chunks(path, args.rate, args.chunk, args.skip):
         n = len(block)
         win = np.blackman(n)
         spec = np.fft.fftshift(np.fft.fft(block * win))
-        mag = 20 * np.log10(np.abs(spec) + 1e-12)
+        power = np.abs(spec) ** 2
+        mag = 10 * np.log10(power + 1e-24)
         freqs = center + np.fft.fftshift(np.fft.fftfreq(n, 1 / args.rate))
+
+        if psum is None or psum.shape != power.shape:
+            psum = power.copy()
+        else:
+            psum += power
 
         noise_ref.append(np.median(mag))
         row = f"{t:6.1f} "
@@ -153,6 +168,36 @@ def main():
         err = f_pk - tgt
         print(f"{tgt:>14.0f} {f_pk:>14.1f} {err:>+10.1f} "
               f"{err/tgt*1e6:>+8.2f} {db-nf:>8.1f}")
+
+    # Averaged-spectrum peak list.  For FSK this is the direct read-out: the
+    # two strongest lines are the rails and their spacing is the shift.
+    if args.top and psum is not None:
+        mag = 10 * np.log10(psum + 1e-24)
+        nf = float(np.median(mag))
+        sel = np.abs(freqs - span_centre) <= args.top_span
+        idx = np.flatnonzero(sel)
+        # local maxima only, then greedily take the strongest with separation
+        peaks = [i for i in idx
+                 if 0 < i < len(mag) - 1 and mag[i] >= mag[i - 1]
+                 and mag[i] >= mag[i + 1]]
+        peaks.sort(key=lambda i: -mag[i])
+        df = freqs[1] - freqs[0]
+        chosen = []
+        for i in peaks:
+            f_pk, db = peak_near(mag, freqs, freqs[i], df * 1.5)
+            if all(abs(f_pk - c[0]) >= args.top_sep for c in chosen):
+                chosen.append((f_pk, db))
+            if len(chosen) >= args.top:
+                break
+        print(f"\ntop {len(chosen)} lines within +-{args.top_span:.0f} Hz of "
+              f"{span_centre:.0f} Hz (averaged over {len(noise_ref)} chunks):")
+        print(f"{'freq (Hz)':>16} {'SNR dB':>8}   offset from strongest")
+        ref = chosen[0][0] if chosen else 0
+        for f_pk, db in chosen:
+            print(f"{f_pk:>16.2f} {db-nf:>8.1f}   {f_pk-ref:>+10.2f}")
+        if len(chosen) >= 2:
+            sep = abs(chosen[0][0] - chosen[1][0])
+            print(f"\nseparation of two strongest lines: {sep:.3f} Hz")
 
     if tmp:
         os.unlink(path)

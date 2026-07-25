@@ -1,18 +1,19 @@
-// ESP8266 HF beacon -- milestone 1: bare carrier near 28.100 MHz.
+// ESP8266 HF beacon -- milestone 2: 2-FSK, two rails 170 Hz apart.
 //
 // The I2S peripheral is clocked at 80 Mbit/s and fed from a circular SLC/DMA
-// buffer, so GPIO3 becomes a 1-bit DDS: the buffer holds a square wave whose
-// period is 80e6/f bits.  The buffer length is chosen so it contains an exact
-// integer number of carrier cycles, which makes the DMA wrap phase-continuous.
+// ring, so GPIO3 is a 1-bit DDS: the buffer contents *are* the RF waveform.
+// Each buffer holds a whole number of carrier cycles, which is what makes the
+// DMA wrap phase-continuous.
+//
+// FSK is done by repointing DMA descriptors, never by bit-banging the pin.
+// Mark and space have *different buffer lengths* -- that is the whole trick.
+// For one fixed length W the reachable frequencies sit on a (FBIT/32)/W grid,
+// and putting both rails on the same grid at 170 Hz spacing would need ~59 kB
+// per rail.  Giving each rail its own length, each with its own integer cycle
+// count, costs 5380 B total.  See tools/dds_search.py and NOTES.md.
 //
 // !! GPIO3 is the UART RX pin.  Once I2S starts, serial *input* is gone.
 //    Serial output on GPIO1/TX keeps working.
-//
-// Bit order and crystal offset were both settled by measurement -- see NOTES.md
-// for the sweep that established them.  MSB of each DMA word leaves first, and
-// the board's 26 MHz crystal runs -14.47 ppm slow, which is compensated by
-// choosing buffer constants against the *measured* bit clock rather than the
-// nominal 80 MHz.
 
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
@@ -26,88 +27,174 @@ extern "C" {
 #include "i2s_regs.h"
 
 // I2S bit clock: 160 MHz PLL / CLKM_DIV(2) / BCK_DIV(1).
-static const uint32_t FBIT_HZ = 80000000UL;
+static const uint32_t FBIT_NOMINAL_HZ = 80000000UL;
 #define WS_I2S_BCK 1
 #define WS_I2S_DIV 2
 
-// Measured against the NESDR SMArt's TCXO: this board reads -14.47 ppm low, so
-// the real bit clock is 79 998 843 Hz, not 80 000 000.  Buffer constants below
-// are solved against the real number.  Re-measure per board.
-static const double FBIT_CAL_HZ = 79998843.0;
-#define CAL_PPM (-14.47)
+// Measured against the NESDR SMArt's TCXO after warm-up.  Per board -- re-run
+// the milestone-1 sweep on any new unit.
+static const double FBIT_CAL_HZ = 79998935.0;
+#define CAL_PPM (-13.31)
 
-// Carrier: 737 words holding 8284 whole cycles emits 28 100 000.55 Hz off the
-// calibrated clock -- 0.55 Hz error, 0.02 ppm.  2948 B fits one DMA descriptor
-// (4092 B cap); 294.8 us per descriptor -> 3.4 kHz EOF interrupt rate.
-#define DDS_WORDS 737
-#define CARRIER_CYCLES 8284
-#define CARRIER_HZ 28100000.55
+// Rails solved against the calibrated clock (tools/dds_search.py).  Both fit
+// one DMA descriptor: datalen is a 12-bit field, so 4095 B / 1023 words is a
+// hard ceiling and it is what constrains every buffer here.
+#define MARK_WORDS 408
+#define MARK_CYCLES 4586
+#define MARK_HZ 28100116.11
 
-static uint32_t g_dds[DDS_WORDS];
-static struct sdio_queue g_desc[2];
+#define SPACE_WORDS 937
+#define SPACE_CYCLES 10532
+#define SPACE_HZ 28099946.09
+
+#define SHIFT_HZ (MARK_HZ - SPACE_HZ)  // 170.023
+
+// 50 baud.  Timing is derived from the emitted word count rather than a timer,
+// so it is locked to the same clock as the carrier and cannot drift relative
+// to it: FBIT/32 = 2 499 966.72 words/s, /50 = 49999.3 words per bit.
+#define BAUD_WORDS_PER_BIT 49999
+
+// Four descriptors gives the EOF ISR three descriptor periods of slack before
+// the DMA could wrap back onto the one being rewritten.
+#define NDESC 4
+
+enum Tone : uint8_t { TONE_SPACE = 0, TONE_MARK = 1 };
+
+static uint32_t g_mark[MARK_WORDS];
+static uint32_t g_space[SPACE_WORDS];
+
+static struct sdio_queue g_desc[NDESC];
+static uint32_t g_desc_words[NDESC];  // words the DMA will emit for each
+
+// Per-tone precomputed descriptor image, so the ISR only does two stores.
+static uint32_t g_tone_w0[2];
+static uint32_t g_tone_ptr[2];
+static uint32_t g_tone_words[2];
+
+static volatile uint8_t g_cur_tone = TONE_MARK;
 static volatile uint32_t g_eof_count = 0;
+static volatile uint32_t g_bit_count = 0;
+static volatile uint32_t g_desc_miss = 0;
+static uint32_t g_word_acc = 0;
 
 // ---------------------------------------------------------------------------
 // DDS table generation
 // ---------------------------------------------------------------------------
 
-enum BitOrder : uint8_t {
-  ORD_MSB_FIRST = 0,      // bit 31 of the word leaves first
-  ORD_HALFWORD_SWAP = 1,  // low halfword first, each MSB-first
-  ORD_LSB_FIRST = 2,      // bit 0 of the word leaves first
-};
-
-static const char *kOrderName[] = {"msb-first", "halfword-swap", "lsb-first"};
-
-static inline uint8_t bitpos_for(uint32_t r, BitOrder o) {
-  switch (o) {
-    case ORD_MSB_FIRST:
-      return 31 - r;
-    case ORD_HALFWORD_SWAP:
-      return (r < 16) ? (15 - r) : (47 - r);
-    default:
-      return r;
-  }
-}
+// Settled by measurement in milestone 1: the MSB of each DMA word leaves the
+// shifter first.  Note that halfword-swapped ordering *also* produces a
+// carrier, only 2.4 dB down, so "I see a carrier" does not confirm this.
+static inline uint8_t bitpos_msb_first(uint32_t r) { return 31 - r; }
 
 // Fill `buf` with a 50% duty square wave holding exactly `cycles` periods
-// across words*32 bits.  Emitted frequency is FBIT_HZ * cycles / (words*32).
-static void dds_build(uint32_t *buf, uint32_t words, uint32_t cycles,
-                      BitOrder o) {
+// across words*32 bits.  Emitted frequency is FBIT * cycles / (words*32).
+static void dds_build(uint32_t *buf, uint32_t words, uint32_t cycles) {
   const uint32_t nbits = words * 32;
   memset(buf, 0, words * sizeof(uint32_t));
   uint32_t acc = 0;  // phase numerator over nbits, exact integer arithmetic
   for (uint32_t i = 0; i < nbits; i++) {
-    if (acc * 2 >= nbits) buf[i >> 5] |= 1u << bitpos_for(i & 31, o);
+    if (acc * 2 >= nbits) buf[i >> 5] |= 1u << bitpos_msb_first(i & 31);
     acc += cycles;
     while (acc >= nbits) acc -= nbits;
   }
+}
+
+// First word of an SLC descriptor: blocksize:12, datalen:12, unused:5,
+// sub_sof:1, eof:1, owner:1 (LSB first).  Precomputed so the ISR can drop it
+// in with a single store instead of a read-modify-write on bitfields.
+static inline uint32_t desc_word0(uint32_t len_bytes) {
+  return (len_bytes & 0xFFF) | ((len_bytes & 0xFFF) << 12) | (1u << 30) |
+         (1u << 31);
+}
+
+// ---------------------------------------------------------------------------
+// Modulator
+// ---------------------------------------------------------------------------
+
+// Milestone 2 verification schedule.  Toggling every bit puts both rails up at
+// once, but its spectrum is a comb of modulation sidebands -- and because mark
+// and space descriptors are different lengths (408 vs 937 words), bit
+// durations quantise differently and the comb is not even symmetric.  That is
+// fine for RTTY but useless for *measuring* the rails.  So the beacon spends
+// 10 s on steady mark and 10 s on steady space, where each rail is a clean CW
+// line, before 10 s of 50-baud toggling to exercise the switching path.
+// One capture covers all three because the phases sit at different frequencies.
+enum Phase : uint8_t { PH_MARK = 0, PH_SPACE = 1, PH_TOGGLE = 2 };
+static const char *kPhaseName[] = {"steady-mark", "steady-space", "toggle"};
+#define PHASE_BITS 500  // 500 bits @ 50 baud = 10 s
+
+static volatile uint8_t g_phase = PH_MARK;
+static uint32_t g_phase_bits = 0;
+
+static inline uint8_t next_bit() {
+  switch (g_phase) {
+    case PH_MARK:
+      return TONE_MARK;
+    case PH_SPACE:
+      return TONE_SPACE;
+    default:
+      return g_cur_tone ^ 1;
+  }
+}
+
+// Fires once per completed descriptor (2.7-6.1 kHz depending on rail).  Must
+// stay in IRAM and stay short.
+static void IRAM_ATTR slc_isr(void *, void *) {
+  uint32_t st = READ_PERI_REG(SLC_INT_STATUS);
+  WRITE_PERI_REG(SLC_INT_CLR, 0xffffffff);
+  if (!(st & SLC_RX_EOF_INT_ST)) return;
+
+  g_eof_count++;
+
+  // Which descriptor just finished?  Ask the hardware rather than keeping a
+  // rotating counter -- a counter would desync permanently if an interrupt
+  // were ever missed, this cannot.
+  uint32_t eof = READ_PERI_REG(SLC_RX_EOF_DES_ADDR) & 0xFFFFF;
+  int idx = -1;
+  for (int i = 0; i < NDESC; i++) {
+    if ((((uint32_t)&g_desc[i]) & 0xFFFFF) == eof) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    g_desc_miss++;
+    return;
+  }
+
+  // Advance baud timing by what was actually emitted.  Mark and space
+  // descriptors are different lengths, so this must use the real count.
+  g_word_acc += g_desc_words[idx];
+  if (g_word_acc >= BAUD_WORDS_PER_BIT) {
+    g_word_acc -= BAUD_WORDS_PER_BIT;  // subtract, don't reset: no rate drift
+    g_cur_tone = next_bit();
+    g_bit_count++;
+    if (++g_phase_bits >= PHASE_BITS) {
+      g_phase_bits = 0;
+      g_phase = (g_phase + 1) % 3;
+    }
+  }
+
+  // Re-point the descriptor that just completed.  The DMA has already moved
+  // on to the next one, so this slot is not read again until the ring wraps.
+  const uint8_t t = g_cur_tone;
+  uint32_t *d = (uint32_t *)&g_desc[idx];
+  d[0] = g_tone_w0[t];
+  d[1] = g_tone_ptr[t];
+  g_desc_words[idx] = g_tone_words[t];
 }
 
 // ---------------------------------------------------------------------------
 // I2S + SLC bring-up
 // ---------------------------------------------------------------------------
 
-// Signature must match the core's int_handler_t: (void *arg, void *frame).
-static void IRAM_ATTR slc_isr(void *, void *) {
-  uint32_t st = READ_PERI_REG(SLC_INT_STATUS);
-  WRITE_PERI_REG(SLC_INT_CLR, 0xffffffff);
-  if (st) g_eof_count++;
-}
-
-static void i2s_dds_start(uint32_t *buf, uint32_t words) {
-  const uint32_t len = words * 4;
-
-  // Two descriptors pointing at the same buffer, linked into a ring.
-  for (int i = 0; i < 2; i++) {
-    g_desc[i].owner = 1;
-    g_desc[i].eof = 1;
-    g_desc[i].sub_sof = 0;
-    g_desc[i].unused = 0;
-    g_desc[i].datalen = len;
-    g_desc[i].blocksize = len;
-    g_desc[i].buf_ptr = (uint32_t)buf;
-    g_desc[i].next_link_ptr = (uint32_t)&g_desc[i ^ 1];
+static void i2s_dds_start() {
+  for (int i = 0; i < NDESC; i++) {
+    uint32_t *d = (uint32_t *)&g_desc[i];
+    d[0] = g_tone_w0[TONE_MARK];
+    d[1] = g_tone_ptr[TONE_MARK];
+    g_desc[i].next_link_ptr = (uint32_t)&g_desc[(i + 1) % NDESC];
+    g_desc_words[i] = g_tone_words[TONE_MARK];
   }
 
   // Reset the DMA engine.  TX_LOOP_TEST is left set deliberately: without it
@@ -182,8 +269,25 @@ static void i2s_dds_start(uint32_t *buf, uint32_t words) {
 }
 
 // ---------------------------------------------------------------------------
-// Milestone 1: single calibrated carrier
-// ---------------------------------------------------------------------------
+
+// The ISR writes descriptor word 0 as a raw uint32.  If the compiler ever laid
+// the bitfields out differently that would silently emit garbage, so check the
+// hand-packed value against a struct-assigned one before starting.
+static bool check_desc_packing() {
+  struct sdio_queue t;
+  memset(&t, 0, sizeof(t));
+  t.blocksize = MARK_WORDS * 4;
+  t.datalen = MARK_WORDS * 4;
+  t.sub_sof = 0;
+  t.unused = 0;
+  t.eof = 1;
+  t.owner = 1;
+  uint32_t via_struct = ((uint32_t *)&t)[0];
+  uint32_t via_manual = desc_word0(MARK_WORDS * 4);
+  Serial.printf("desc word0: struct=%08x manual=%08x %s\n", via_struct,
+                via_manual, via_struct == via_manual ? "OK" : "MISMATCH!");
+  return via_struct == via_manual;
+}
 
 static uint32_t g_next_report = 0;
 
@@ -191,36 +295,66 @@ void setup() {
   // TX-only: GPIO3/RX is about to become the RF output pin.
   Serial.begin(115200, SERIAL_8N1, SERIAL_TX_ONLY);
   delay(200);
-  Serial.printf("\n\nESP8266 HF beacon / KD9PRC -- milestone 1 (bare carrier)\n");
+  Serial.printf("\n\nESP8266 HF beacon / KD9PRC -- milestone 2 (2-FSK)\n");
   Serial.printf("I2S bit clock %.0f Hz measured (%.2f ppm vs nominal %u)\n",
-                FBIT_CAL_HZ, CAL_PPM, (unsigned)FBIT_HZ);
-  Serial.printf("carrier %.2f Hz = %u cycles / %u words (%u B, %.1f us/desc)\n",
-                CARRIER_HZ, (unsigned)CARRIER_CYCLES, (unsigned)DDS_WORDS,
-                (unsigned)(DDS_WORDS * 4), DDS_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
+                FBIT_CAL_HZ, CAL_PPM, (unsigned)FBIT_NOMINAL_HZ);
+  Serial.printf("mark  %.2f Hz = %u cyc / %u words (%u B, %.1f us)\n", MARK_HZ,
+                (unsigned)MARK_CYCLES, (unsigned)MARK_WORDS,
+                (unsigned)(MARK_WORDS * 4), MARK_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
+  Serial.printf("space %.2f Hz = %u cyc / %u words (%u B, %.1f us)\n", SPACE_HZ,
+                (unsigned)SPACE_CYCLES, (unsigned)SPACE_WORDS,
+                (unsigned)(SPACE_WORDS * 4),
+                SPACE_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
+  Serial.printf("shift %.3f Hz, 50 baud = %u words/bit (%.3f ms)\n", SHIFT_HZ,
+                (unsigned)BAUD_WORDS_PER_BIT,
+                BAUD_WORDS_PER_BIT * 32.0 / FBIT_CAL_HZ * 1e3);
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
   WiFi.forceSleepBegin();
   delay(10);
-  Serial.printf("WiFi off. free heap %u\n", ESP.getFreeHeap());
+
+  if (!check_desc_packing()) {
+    Serial.printf("refusing to transmit with a bad descriptor layout\n");
+    while (1) delay(1000);
+  }
+
+  dds_build(g_mark, MARK_WORDS, MARK_CYCLES);
+  dds_build(g_space, SPACE_WORDS, SPACE_CYCLES);
+
+  g_tone_w0[TONE_MARK] = desc_word0(MARK_WORDS * 4);
+  g_tone_ptr[TONE_MARK] = (uint32_t)g_mark;
+  g_tone_words[TONE_MARK] = MARK_WORDS;
+  g_tone_w0[TONE_SPACE] = desc_word0(SPACE_WORDS * 4);
+  g_tone_ptr[TONE_SPACE] = (uint32_t)g_space;
+  g_tone_words[TONE_SPACE] = SPACE_WORDS;
+
+  Serial.printf("buffers built, free heap %u\n", ESP.getFreeHeap());
 
   for (int s = 5; s > 0; s--) {
     Serial.printf("RF on GPIO3 (UART RX) in %d...\n", s);
     delay(1000);
   }
 
-  dds_build(g_dds, DDS_WORDS, CARRIER_CYCLES, ORD_MSB_FIRST);
-  i2s_dds_start(g_dds, DDS_WORDS);
-  Serial.printf("I2S running (%s). UART RX is now RF output.\n",
-                kOrderName[ORD_MSB_FIRST]);
+  i2s_dds_start();
+  Serial.printf("I2S running, toggling mark/space every bit.\n");
   g_next_report = millis() + 10000;
 }
 
 void loop() {
+  static uint32_t last_bits = 0, last_ms = 0;
   if ((int32_t)(millis() - g_next_report) >= 0) {
-    Serial.printf("[%6lus] eof_irq=%u heap=%u\n", millis() / 1000,
-                  (unsigned)g_eof_count, ESP.getFreeHeap());
-    g_next_report = millis() + 10000;
+    uint32_t now = millis(), bits = g_bit_count;
+    // Windowed rate -- an average since boot would be dragged down by the
+    // startup delay and read low forever.
+    double baud = last_ms ? (bits - last_bits) * 1000.0 / (now - last_ms) : 0.0;
+    Serial.printf("[%6lus] %-12s bits=%u %.2f baud eof=%u miss=%u heap=%u\n",
+                  now / 1000, kPhaseName[g_phase], (unsigned)bits, baud,
+                  (unsigned)g_eof_count, (unsigned)g_desc_miss,
+                  ESP.getFreeHeap());
+    last_bits = bits;
+    last_ms = now;
+    g_next_report = now + 10000;
   }
   delay(10);
 }

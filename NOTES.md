@@ -74,14 +74,19 @@ space; the best result under a 4092 B/descriptor cap:
 
 | rail | W (words) | bytes | M (cycles) | f (Hz) | period |
 |---|---|---|---|---|---|
-| mark | 771 | 3084 | 8666 | 28 099 870.30 | 308.4 µs |
-| space | 667 | 2668 | 7497 | 28 099 700.15 | 266.8 µs |
+| mark | 408 | 1632 | 4586 | 28 100 116.11 | 163.2 µs |
+| space | 937 | 3748 | 10532 | 28 099 946.09 | 374.8 µs |
 
-Shift = **170.148 Hz** (target 170), total 5752 B, EOF interrupt 3.2–3.7 kHz.
-The pair centre sits 215 Hz below 28.100 MHz, which is irrelevant next to the
-crystal offset. Exact baud timing falls out of accumulating emitted words:
-80e6/32 = 2.5e6 words/s, so 50 baud is exactly 50000 words per bit and 45.45
-baud is 55005.5.
+Shift = **170.023 Hz** (target 170), total 5380 B, EOF interrupt 6.1/2.7 kHz.
+Pair centre +31 Hz from 28.100 MHz. Solved against the *calibrated* clock; the
+lopsided descriptor periods are harmless (the ISR is ~0.6 µs, so even the
+6.1 kHz rail costs 0.4% CPU) but they do set the modulation jitter — see below.
+
+Baud timing falls out of accumulating emitted words rather than using a timer,
+which locks it to the same clock as the carrier: FBIT/32 = 2 499 966.7 words/s,
+so 50 baud is 49999 words/bit (−6.7 ppm) and 45.45 baud is 55005 (+4.2 ppm).
+The accumulator *subtracts* the threshold instead of resetting, so the average
+rate has no drift even though individual bits are quantised.
 
 ## Gotchas found so far
 
@@ -219,6 +224,78 @@ the first calibration was taken while the crystal was still settling at
 
 Chasing below ~1 ppm is not meaningful: ambient temperature moves the crystal
 by more than that.
+
+## Milestone 2 result — FSK, both rails, 170.12 Hz shift
+
+Switching is done purely by repointing DMA descriptors; the CPU never touches
+the pin. A ring of four descriptors, and on each EOF interrupt the descriptor
+that just completed is rewritten to whichever rail is currently selected. Four
+gives three descriptor periods of slack before the DMA could wrap back onto the
+slot being rewritten.
+
+**Ask the hardware which descriptor finished.** `SLC_RX_EOF_DES_ADDR`
+(`REG_SLC_BASE + 0x48`) holds the address of the descriptor that raised EOF.
+A rotating counter would have been simpler but would desync *permanently* if a
+single interrupt were ever missed; reading the address cannot drift. Measured
+`miss=0` over 1 000 000 interrupts.
+
+Because the two rails have different buffer lengths, the ISR must also swap
+`datalen`. Rather than read-modify-write the bitfields, each rail has a
+precomputed descriptor word 0 so the ISR does two plain stores. That word is
+hand-packed, so `check_desc_packing()` compares it against a struct-assigned
+one at boot and refuses to transmit on mismatch — a silent bitfield layout
+change would otherwise emit garbage.
+
+### Measured
+
+Steady-mark and steady-space phases, 2 s FFT chunks, 0.5 Hz bins:
+
+| | predicted | measured | error |
+|---|---|---|---|
+| mark | 28 100 116.11 | 28 100 116.56 | +0.45 Hz |
+| space | 28 099 946.09 | 28 099 946.44 | +0.35 Hz |
+| **shift** | **170.023** | **170.120** | **+0.12 Hz vs the 170.0 standard** |
+
+Rail SNR 33 dB, centre +31.5 Hz from 28.100 MHz, 49.96–50.09 baud, heap stable.
+Both rails land within half a hertz of prediction, which says the calibrated
+clock constant is carrying through correctly.
+
+### Measuring the rails needed steady tones, not the toggling signal
+
+First attempt measured the rails straight off the 50-baud toggle and got a
+*150 Hz* separation — apparently a 12% shift error. It was not. Toggling every
+20 ms modulates each rail at 25 Hz, so the spectrum is a comb, and the peak
+picker was locking onto sidebands rather than the rails.
+
+Worse, the comb is not symmetric. The mark rail showed a doublet straddling the
+true frequency at ±12.5 Hz — half of 25 Hz, i.e. an 80 ms period, not 40 ms.
+That is the signature of consecutive mark bits having *unequal durations*:
+mark bits quantise to whole 408-word descriptors and space bits to 937-word
+ones, so the accumulator remainder cycles with period 2 and the pattern repeats
+every four bits rather than every two.
+
+Fix was to make the firmware cycle 10 s steady mark → 10 s steady space →
+10 s toggle. Each rail becomes a clean CW line, one capture covers everything,
+and the phases are self-identifying because they sit at different frequencies.
+
+**Lesson: do not measure a carrier's frequency through its own modulation.**
+Give the thing a steady-tone mode for calibration; it costs ten lines.
+
+### Modulation jitter (accepted, documented)
+
+Bit boundaries can only land on descriptor boundaries, so bit duration is
+quantised to the period of whichever rail is being emitted:
+
+| rail | descriptor | as % of 20 ms bit (50 baud) | at 45.45 baud |
+|---|---|---|---|
+| mark | 163.2 µs | 0.82% | 0.74% |
+| space | 374.8 µs | 1.87% | 1.70% |
+
+Under 2% worst case, and it does not accumulate — the subtract-don't-reset
+accumulator keeps the average rate exact, and RTTY resyncs on every start bit.
+Well inside what any demodulator tolerates. If it ever needs to be smaller, the
+608/629-word pair from `dds_search.py` has near-equal periods (243/252 µs) and
+halves the worst case, at the cost of a slightly worse shift (169.963 Hz).
 
 ## Spectral purity — read this before connecting an antenna
 
