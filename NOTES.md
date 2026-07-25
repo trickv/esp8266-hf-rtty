@@ -297,6 +297,49 @@ Well inside what any demodulator tolerates. If it ever needs to be smaller, the
 608/629-word pair from `dds_search.py` has near-equal periods (243/252 µs) and
 halves the worst case, at the cost of a slightly worse shift (169.963 Hz).
 
+## Why the signal is invisible on a normal waterfall (RBW)
+
+This one cost real confusion, so it is worth stating plainly: **a 33 dB SNR
+measurement does not mean the signal is visible on a waterfall.** SNR here is
+per FFT bin, and a carrier puts all its power in *one* bin while noise power
+scales with bin width. Widen the resolution bandwidth and the SNR goes away
+one-for-one:
+
+    SNR(B) = 33 dB - 10*log10(B / 0.5 Hz)
+
+| RBW | SNR | |
+|---|---|---|
+| 0.5 Hz | 33 dB | what `sdr_measure.py` uses (2 s chunks) |
+| 7.6 Hz | 21 dB | 250 kS/s with a 32768-point FFT |
+| 62.5 Hz | 12 dB | 2.048 MS/s with a 32768-point FFT |
+| 500 Hz | 3 dB | 2.048 MS/s, 4096-point FFT |
+| 1 kHz | 0 dB | invisible |
+
+`rtl_tcp` defaults to 2.048 MS/s, and most clients default to a 2048–4096 point
+FFT. That is 500–1000 Hz per bin, which buries this signal exactly at the noise
+floor. Nothing is wrong with the transmitter; the signal is simply narrower
+than the display's resolution.
+
+To see it: drop the client sample rate to ~250 kHz and raise the FFT size.
+And **do not centre the receiver on the signal** — the RTL-SDR is zero-IF, so
+there is a DC spike sitting precisely at the tuned centre frequency. Centre
+40–60 kHz away and look off to the side. `sdr_measure.py` does this
+automatically via `--offset`.
+
+### `env:finder` — the keyed-carrier build
+
+Because a steady narrow line is easy to miss and a blinking one is not, there
+is a second build (`./sync.sh upload finder`) that keys the carrier fully on
+and off on a 20 s cycle:
+
+    5 s at 28.100001 MHz -> 5 s off -> 5 s at 28.104996 MHz -> 5 s off
+
+"Off" is a buffer of all zeros: no transitions on the pin means no RF at all,
+and it reuses the existing tone-table machinery rather than stopping I2S.
+Two frequencies 5 kHz apart so it shows up whether the display is zoomed in on
+28.100 or looking wider, and neither lands on a DC spike at 28.100. Slot timing
+is counted in emitted words like everything else, so it is 5.000 s exactly.
+
 ## Spectral purity — read this before connecting an antenna
 
 A 1-bit DDS has no reconstruction filter, so the images at `FBIT ± f` are not

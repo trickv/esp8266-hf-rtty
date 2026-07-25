@@ -1,16 +1,15 @@
-// ESP8266 HF beacon -- milestone 2: 2-FSK, two rails 170 Hz apart.
+// ESP8266 HF beacon -- I2S peripheral as a 1-bit DDS on GPIO3.
 //
-// The I2S peripheral is clocked at 80 Mbit/s and fed from a circular SLC/DMA
-// ring, so GPIO3 is a 1-bit DDS: the buffer contents *are* the RF waveform.
-// Each buffer holds a whole number of carrier cycles, which is what makes the
-// DMA wrap phase-continuous.
+// The I2S serialiser is clocked at 80 Mbit/s and fed from a circular SLC/DMA
+// ring, so the buffer contents *are* the RF waveform.  Each buffer holds a
+// whole number of carrier cycles, which is what makes the DMA wrap
+// phase-continuous.  Modulation is done by repointing DMA descriptors from the
+// EOF interrupt; the CPU never touches the pin.
 //
-// FSK is done by repointing DMA descriptors, never by bit-banging the pin.
-// Mark and space have *different buffer lengths* -- that is the whole trick.
-// For one fixed length W the reachable frequencies sit on a (FBIT/32)/W grid,
-// and putting both rails on the same grid at 170 Hz spacing would need ~59 kB
-// per rail.  Giving each rail its own length, each with its own integer cycle
-// count, costs 5380 B total.  See tools/dds_search.py and NOTES.md.
+// Two builds from this one source (see platformio.ini):
+//   env:d1_mini  -- milestone 2: 2-FSK, mark/space 170 Hz apart at 50 baud
+//   env:finder   -- FINDER_MODE: keyed carrier, for locating the signal on a
+//                   waterfall when resolution bandwidth is hiding it
 //
 // !! GPIO3 is the UART RX pin.  Once I2S starts, serial *input* is gone.
 //    Serial output on GPIO1/TX keeps working.
@@ -26,6 +25,10 @@ extern "C" {
 
 #include "i2s_regs.h"
 
+#ifndef FINDER_MODE
+#define FINDER_MODE 0
+#endif
+
 // I2S bit clock: 160 MHz PLL / CLKM_DIV(2) / BCK_DIV(1).
 static const uint32_t FBIT_NOMINAL_HZ = 80000000UL;
 #define WS_I2S_BCK 1
@@ -36,9 +39,82 @@ static const uint32_t FBIT_NOMINAL_HZ = 80000000UL;
 static const double FBIT_CAL_HZ = 79998935.0;
 #define CAL_PPM (-13.31)
 
-// Rails solved against the calibrated clock (tools/dds_search.py).  Both fit
-// one DMA descriptor: datalen is a 12-bit field, so 4095 B / 1023 words is a
-// hard ceiling and it is what constrains every buffer here.
+// One SLC descriptor carries at most 4095 B (datalen is a 12-bit field), so
+// every buffer here must stay under 1023 words.  This is the constraint that
+// shaped all the buffer sizing -- see tools/dds_search.py.
+#define DESC_MAX_WORDS 1023
+
+// Four descriptors gives the EOF ISR three descriptor periods of slack before
+// the DMA could wrap back onto the one being rewritten.
+#define NDESC 4
+#define MAX_TONES 3
+
+// ---------------------------------------------------------------------------
+// Shared state (declared before the mode tables -- next_tone() reads it)
+// ---------------------------------------------------------------------------
+
+static struct sdio_queue g_desc[NDESC];
+static uint32_t g_desc_words[NDESC];  // words each descriptor will emit
+
+// Per-tone precomputed descriptor image, so the ISR only does two stores.
+static uint32_t g_tone_w0[MAX_TONES];
+static uint32_t g_tone_ptr[MAX_TONES];
+static uint32_t g_tone_words[MAX_TONES];
+
+static volatile uint8_t g_cur_tone = 0;
+static volatile uint32_t g_eof_count = 0;
+static volatile uint32_t g_step_count = 0;  // bits (FSK) or slots (finder)
+static volatile uint32_t g_desc_miss = 0;
+static uint32_t g_word_acc = 0;
+
+// ---------------------------------------------------------------------------
+// Mode-specific waveform tables
+// ---------------------------------------------------------------------------
+
+#if FINDER_MODE
+
+// Keyed carrier for finding the signal on a waterfall.  A steady narrow line
+// is easy to miss; a blinking one is not.  Two frequencies 5 kHz apart so it
+// shows up whether the display is zoomed in on 28.100 or looking wider, and
+// neither sits on the receiver's DC spike if it is centred on 28.100 MHz.
+//
+//   5 s at 28.100001 MHz -> 5 s off -> 5 s at 28.104996 MHz -> 5 s off
+#define F1_WORDS 533
+#define F1_CYCLES 5991
+#define F1_HZ 28100001.15
+
+#define F2_WORDS 987
+#define F2_CYCLES 11096
+#define F2_HZ 28104995.65
+
+#define SILENCE_WORDS 533  // all zeros -> pin sits at DC -> no RF at all
+
+enum ToneIdx : uint8_t { TONE_F1 = 0, TONE_F2 = 1, TONE_SILENCE = 2 };
+
+static uint32_t g_f1[F1_WORDS];
+static uint32_t g_f2[F2_WORDS];
+static uint32_t g_silence[SILENCE_WORDS];
+
+// 5 s per slot, counted in emitted words like everything else.
+#define SLOT_WORDS 12499834u
+#define ACC_THRESHOLD SLOT_WORDS
+
+static const uint8_t kSlotTone[4] = {TONE_F1, TONE_SILENCE, TONE_F2,
+                                     TONE_SILENCE};
+static const char *kSlotName[4] = {"ON 28.100", "off", "ON 28.105", "off"};
+static volatile uint8_t g_slot = 0;
+
+static inline uint8_t next_tone() {
+  g_slot = (g_slot + 1) & 3;
+  return kSlotTone[g_slot];
+}
+
+#else  // milestone 2: 2-FSK
+
+// Rails solved against the calibrated clock (tools/dds_search.py).  They have
+// *different lengths* on purpose: for one fixed length the reachable
+// frequencies sit on a (FBIT/32)/W grid, and putting both rails on the same
+// grid 170 Hz apart would need ~59 kB per rail.
 #define MARK_WORDS 408
 #define MARK_CYCLES 4586
 #define MARK_HZ 28100116.11
@@ -49,33 +125,42 @@ static const double FBIT_CAL_HZ = 79998935.0;
 
 #define SHIFT_HZ (MARK_HZ - SPACE_HZ)  // 170.023
 
-// 50 baud.  Timing is derived from the emitted word count rather than a timer,
-// so it is locked to the same clock as the carrier and cannot drift relative
-// to it: FBIT/32 = 2 499 966.72 words/s, /50 = 49999.3 words per bit.
-#define BAUD_WORDS_PER_BIT 49999
-
-// Four descriptors gives the EOF ISR three descriptor periods of slack before
-// the DMA could wrap back onto the one being rewritten.
-#define NDESC 4
-
-enum Tone : uint8_t { TONE_SPACE = 0, TONE_MARK = 1 };
+enum ToneIdx : uint8_t { TONE_SPACE = 0, TONE_MARK = 1 };
 
 static uint32_t g_mark[MARK_WORDS];
 static uint32_t g_space[SPACE_WORDS];
 
-static struct sdio_queue g_desc[NDESC];
-static uint32_t g_desc_words[NDESC];  // words the DMA will emit for each
+// 50 baud.  FBIT/32 = 2 499 966.7 words/s, /50 = 49999.3 words per bit.
+#define BAUD_WORDS_PER_BIT 49999u
+#define ACC_THRESHOLD BAUD_WORDS_PER_BIT
 
-// Per-tone precomputed descriptor image, so the ISR only does two stores.
-static uint32_t g_tone_w0[2];
-static uint32_t g_tone_ptr[2];
-static uint32_t g_tone_words[2];
+// Verification schedule.  Toggling every bit puts both rails up at once, but
+// its spectrum is a 25 Hz comb and the rails cannot be measured through it.
+// Steady phases give clean CW lines; the phases self-identify because they sit
+// at different frequencies.
+enum Phase : uint8_t { PH_MARK = 0, PH_SPACE = 1, PH_TOGGLE = 2 };
+static const char *kPhaseName[] = {"steady-mark", "steady-space", "toggle"};
+#define PHASE_BITS 500  // 500 bits @ 50 baud = 10 s
 
-static volatile uint8_t g_cur_tone = TONE_MARK;
-static volatile uint32_t g_eof_count = 0;
-static volatile uint32_t g_bit_count = 0;
-static volatile uint32_t g_desc_miss = 0;
-static uint32_t g_word_acc = 0;
+static volatile uint8_t g_phase = PH_MARK;
+static uint32_t g_phase_bits = 0;
+
+static inline uint8_t next_tone() {
+  if (++g_phase_bits >= PHASE_BITS) {
+    g_phase_bits = 0;
+    g_phase = (g_phase + 1) % 3;
+  }
+  switch (g_phase) {
+    case PH_MARK:
+      return TONE_MARK;
+    case PH_SPACE:
+      return TONE_SPACE;
+    default:
+      return g_cur_tone ^ 1;
+  }
+}
+
+#endif
 
 // ---------------------------------------------------------------------------
 // DDS table generation
@@ -107,37 +192,17 @@ static inline uint32_t desc_word0(uint32_t len_bytes) {
          (1u << 31);
 }
 
-// ---------------------------------------------------------------------------
-// Modulator
-// ---------------------------------------------------------------------------
-
-// Milestone 2 verification schedule.  Toggling every bit puts both rails up at
-// once, but its spectrum is a comb of modulation sidebands -- and because mark
-// and space descriptors are different lengths (408 vs 937 words), bit
-// durations quantise differently and the comb is not even symmetric.  That is
-// fine for RTTY but useless for *measuring* the rails.  So the beacon spends
-// 10 s on steady mark and 10 s on steady space, where each rail is a clean CW
-// line, before 10 s of 50-baud toggling to exercise the switching path.
-// One capture covers all three because the phases sit at different frequencies.
-enum Phase : uint8_t { PH_MARK = 0, PH_SPACE = 1, PH_TOGGLE = 2 };
-static const char *kPhaseName[] = {"steady-mark", "steady-space", "toggle"};
-#define PHASE_BITS 500  // 500 bits @ 50 baud = 10 s
-
-static volatile uint8_t g_phase = PH_MARK;
-static uint32_t g_phase_bits = 0;
-
-static inline uint8_t next_bit() {
-  switch (g_phase) {
-    case PH_MARK:
-      return TONE_MARK;
-    case PH_SPACE:
-      return TONE_SPACE;
-    default:
-      return g_cur_tone ^ 1;
-  }
+static void register_tone(uint8_t idx, uint32_t *buf, uint32_t words) {
+  g_tone_w0[idx] = desc_word0(words * 4);
+  g_tone_ptr[idx] = (uint32_t)buf;
+  g_tone_words[idx] = words;
 }
 
-// Fires once per completed descriptor (2.7-6.1 kHz depending on rail).  Must
+// ---------------------------------------------------------------------------
+// Modulator ISR
+// ---------------------------------------------------------------------------
+
+// Fires once per completed descriptor (2.5-6.1 kHz depending on tone).  Must
 // stay in IRAM and stay short.
 static void IRAM_ATTR slc_isr(void *, void *) {
   uint32_t st = READ_PERI_REG(SLC_INT_STATUS);
@@ -162,17 +227,13 @@ static void IRAM_ATTR slc_isr(void *, void *) {
     return;
   }
 
-  // Advance baud timing by what was actually emitted.  Mark and space
-  // descriptors are different lengths, so this must use the real count.
+  // Advance timing by what was actually emitted -- tones have different
+  // descriptor lengths, so this must use the real count.
   g_word_acc += g_desc_words[idx];
-  if (g_word_acc >= BAUD_WORDS_PER_BIT) {
-    g_word_acc -= BAUD_WORDS_PER_BIT;  // subtract, don't reset: no rate drift
-    g_cur_tone = next_bit();
-    g_bit_count++;
-    if (++g_phase_bits >= PHASE_BITS) {
-      g_phase_bits = 0;
-      g_phase = (g_phase + 1) % 3;
-    }
+  if (g_word_acc >= ACC_THRESHOLD) {
+    g_word_acc -= ACC_THRESHOLD;  // subtract, don't reset: no rate drift
+    g_cur_tone = next_tone();
+    g_step_count++;
   }
 
   // Re-point the descriptor that just completed.  The DMA has already moved
@@ -189,12 +250,13 @@ static void IRAM_ATTR slc_isr(void *, void *) {
 // ---------------------------------------------------------------------------
 
 static void i2s_dds_start() {
+  const uint8_t t0 = g_cur_tone;
   for (int i = 0; i < NDESC; i++) {
     uint32_t *d = (uint32_t *)&g_desc[i];
-    d[0] = g_tone_w0[TONE_MARK];
-    d[1] = g_tone_ptr[TONE_MARK];
+    d[0] = g_tone_w0[t0];
+    d[1] = g_tone_ptr[t0];
     g_desc[i].next_link_ptr = (uint32_t)&g_desc[(i + 1) % NDESC];
-    g_desc_words[i] = g_tone_words[TONE_MARK];
+    g_desc_words[i] = g_tone_words[t0];
   }
 
   // Reset the DMA engine.  TX_LOOP_TEST is left set deliberately: without it
@@ -276,14 +338,14 @@ static void i2s_dds_start() {
 static bool check_desc_packing() {
   struct sdio_queue t;
   memset(&t, 0, sizeof(t));
-  t.blocksize = MARK_WORDS * 4;
-  t.datalen = MARK_WORDS * 4;
+  t.blocksize = 1024;
+  t.datalen = 1024;
   t.sub_sof = 0;
   t.unused = 0;
   t.eof = 1;
   t.owner = 1;
   uint32_t via_struct = ((uint32_t *)&t)[0];
-  uint32_t via_manual = desc_word0(MARK_WORDS * 4);
+  uint32_t via_manual = desc_word0(1024);
   Serial.printf("desc word0: struct=%08x manual=%08x %s\n", via_struct,
                 via_manual, via_struct == via_manual ? "OK" : "MISMATCH!");
   return via_struct == via_manual;
@@ -295,19 +357,10 @@ void setup() {
   // TX-only: GPIO3/RX is about to become the RF output pin.
   Serial.begin(115200, SERIAL_8N1, SERIAL_TX_ONLY);
   delay(200);
-  Serial.printf("\n\nESP8266 HF beacon / KD9PRC -- milestone 2 (2-FSK)\n");
+  Serial.printf("\n\nESP8266 HF beacon / KD9PRC -- %s\n",
+                FINDER_MODE ? "FINDER MODE (keyed carrier)" : "milestone 2 (2-FSK)");
   Serial.printf("I2S bit clock %.0f Hz measured (%.2f ppm vs nominal %u)\n",
                 FBIT_CAL_HZ, CAL_PPM, (unsigned)FBIT_NOMINAL_HZ);
-  Serial.printf("mark  %.2f Hz = %u cyc / %u words (%u B, %.1f us)\n", MARK_HZ,
-                (unsigned)MARK_CYCLES, (unsigned)MARK_WORDS,
-                (unsigned)(MARK_WORDS * 4), MARK_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
-  Serial.printf("space %.2f Hz = %u cyc / %u words (%u B, %.1f us)\n", SPACE_HZ,
-                (unsigned)SPACE_CYCLES, (unsigned)SPACE_WORDS,
-                (unsigned)(SPACE_WORDS * 4),
-                SPACE_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
-  Serial.printf("shift %.3f Hz, 50 baud = %u words/bit (%.3f ms)\n", SHIFT_HZ,
-                (unsigned)BAUD_WORDS_PER_BIT,
-                BAUD_WORDS_PER_BIT * 32.0 / FBIT_CAL_HZ * 1e3);
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
@@ -319,15 +372,39 @@ void setup() {
     while (1) delay(1000);
   }
 
+#if FINDER_MODE
+  Serial.printf("f1 %.2f Hz = %u cyc / %u words (%.1f us/desc)\n", F1_HZ,
+                (unsigned)F1_CYCLES, (unsigned)F1_WORDS,
+                F1_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
+  Serial.printf("f2 %.2f Hz = %u cyc / %u words (%.1f us/desc)\n", F2_HZ,
+                (unsigned)F2_CYCLES, (unsigned)F2_WORDS,
+                F2_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
+  Serial.printf("pattern: 5 s f1 / 5 s off / 5 s f2 / 5 s off (%u words/slot)\n",
+                (unsigned)SLOT_WORDS);
+  dds_build(g_f1, F1_WORDS, F1_CYCLES);
+  dds_build(g_f2, F2_WORDS, F2_CYCLES);
+  memset(g_silence, 0, sizeof(g_silence));  // no transitions -> no RF
+  register_tone(TONE_F1, g_f1, F1_WORDS);
+  register_tone(TONE_F2, g_f2, F2_WORDS);
+  register_tone(TONE_SILENCE, g_silence, SILENCE_WORDS);
+  g_slot = 0;
+  g_cur_tone = TONE_F1;
+#else
+  Serial.printf("mark  %.2f Hz = %u cyc / %u words (%.1f us/desc)\n", MARK_HZ,
+                (unsigned)MARK_CYCLES, (unsigned)MARK_WORDS,
+                MARK_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
+  Serial.printf("space %.2f Hz = %u cyc / %u words (%.1f us/desc)\n", SPACE_HZ,
+                (unsigned)SPACE_CYCLES, (unsigned)SPACE_WORDS,
+                SPACE_WORDS * 32.0 / FBIT_CAL_HZ * 1e6);
+  Serial.printf("shift %.3f Hz, 50 baud = %u words/bit (%.3f ms)\n", SHIFT_HZ,
+                (unsigned)BAUD_WORDS_PER_BIT,
+                BAUD_WORDS_PER_BIT * 32.0 / FBIT_CAL_HZ * 1e3);
   dds_build(g_mark, MARK_WORDS, MARK_CYCLES);
   dds_build(g_space, SPACE_WORDS, SPACE_CYCLES);
-
-  g_tone_w0[TONE_MARK] = desc_word0(MARK_WORDS * 4);
-  g_tone_ptr[TONE_MARK] = (uint32_t)g_mark;
-  g_tone_words[TONE_MARK] = MARK_WORDS;
-  g_tone_w0[TONE_SPACE] = desc_word0(SPACE_WORDS * 4);
-  g_tone_ptr[TONE_SPACE] = (uint32_t)g_space;
-  g_tone_words[TONE_SPACE] = SPACE_WORDS;
+  register_tone(TONE_MARK, g_mark, MARK_WORDS);
+  register_tone(TONE_SPACE, g_space, SPACE_WORDS);
+  g_cur_tone = TONE_MARK;
+#endif
 
   Serial.printf("buffers built, free heap %u\n", ESP.getFreeHeap());
 
@@ -337,24 +414,32 @@ void setup() {
   }
 
   i2s_dds_start();
-  Serial.printf("I2S running, toggling mark/space every bit.\n");
-  g_next_report = millis() + 10000;
+  Serial.printf("I2S running.\n");
+  g_next_report = millis() + 5000;
 }
 
 void loop() {
-  static uint32_t last_bits = 0, last_ms = 0;
+  static uint32_t last_steps = 0, last_ms = 0;
   if ((int32_t)(millis() - g_next_report) >= 0) {
-    uint32_t now = millis(), bits = g_bit_count;
+    uint32_t now = millis(), steps = g_step_count;
     // Windowed rate -- an average since boot would be dragged down by the
     // startup delay and read low forever.
-    double baud = last_ms ? (bits - last_bits) * 1000.0 / (now - last_ms) : 0.0;
-    Serial.printf("[%6lus] %-12s bits=%u %.2f baud eof=%u miss=%u heap=%u\n",
-                  now / 1000, kPhaseName[g_phase], (unsigned)bits, baud,
+    double rate =
+        last_ms ? (steps - last_steps) * 1000.0 / (now - last_ms) : 0.0;
+#if FINDER_MODE
+    Serial.printf("[%6lus] %-10s slots=%u %.3f/s eof=%u miss=%u heap=%u\n",
+                  (unsigned long)(now / 1000), kSlotName[g_slot], (unsigned)steps, rate,
                   (unsigned)g_eof_count, (unsigned)g_desc_miss,
                   ESP.getFreeHeap());
-    last_bits = bits;
+#else
+    Serial.printf("[%6lus] %-12s bits=%u %.2f baud eof=%u miss=%u heap=%u\n",
+                  (unsigned long)(now / 1000), kPhaseName[g_phase], (unsigned)steps, rate,
+                  (unsigned)g_eof_count, (unsigned)g_desc_miss,
+                  ESP.getFreeHeap());
+#endif
+    last_steps = steps;
     last_ms = now;
-    g_next_report = now + 10000;
+    g_next_report = now + 5000;
   }
   delay(10);
 }

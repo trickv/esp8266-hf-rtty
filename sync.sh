@@ -1,8 +1,9 @@
 #!/bin/sh
 # Push the tree to the machine the hardware is on and build there.
-#   ./sync.sh          sync + build
-#   ./sync.sh upload   sync + build + flash
-#   ./sync.sh sync     sync only
+#   ./sync.sh                 sync + build (default env)
+#   ./sync.sh upload          sync + build + flash
+#   ./sync.sh upload finder   flash the keyed-carrier finder build
+#   ./sync.sh sync            sync only
 #
 # Paths stay unexpanded locally on purpose -- ~ must be resolved by the *remote*
 # shell, so DEST is relative to the remote home and PIO is quoted.
@@ -18,4 +19,4 @@ rsync -a --delete \
 
 [ "$1" = "sync" ] && exit 0
 
-ssh "$HOST" "cd $DEST && $PIO run ${1:+-t $1}"
+ssh "$HOST" "cd $DEST && $PIO run ${2:+-e $2} ${1:+-t $1}"
