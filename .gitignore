@@ -1,0 +1,18 @@
+# PlatformIO build output
+.pio/
+
+# Read-only upstream clones used for reference only (see NOTES.md).
+# Deliberately not vendored: lolra is under mixed licensing and most of its
+# RF sources carry a no-AI-training clause.  Re-create with:
+#   git clone --depth 1 https://github.com/cnlohr/channel3 reference/channel3
+#   git clone --depth 1 https://github.com/cnlohr/lolra    reference/lolra
+reference/
+
+# Capture artefacts
+serial.log
+*.iq
+*.csv
+
+__pycache__/
+*.pyc
+.DS_Store

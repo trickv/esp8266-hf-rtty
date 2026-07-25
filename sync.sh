@@ -1,0 +1,21 @@
+#!/bin/sh
+# Push the tree to the machine the hardware is on and build there.
+#   ./sync.sh          sync + build
+#   ./sync.sh upload   sync + build + flash
+#   ./sync.sh sync     sync only
+#
+# Paths stay unexpanded locally on purpose -- ~ must be resolved by the *remote*
+# shell, so DEST is relative to the remote home and PIO is quoted.
+set -e
+
+HOST=vs1.local
+DEST=esp8266-hf-rtty
+PIO='~/.pio-venv/bin/pio'
+
+rsync -a --delete \
+    --exclude reference --exclude .pio --exclude .git --exclude serial.log \
+    platformio.ini src tools NOTES.md "$HOST:$DEST/"
+
+[ "$1" = "sync" ] && exit 0
+
+ssh "$HOST" "cd $DEST && $PIO run ${1:+-t $1}"
