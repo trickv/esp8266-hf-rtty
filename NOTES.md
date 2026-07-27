@@ -390,6 +390,67 @@ something else.
 **When a signal disappears, check a harmonic or image before suspecting the
 firmware.** It separates "not transmitting" from "not coupling" in one capture.
 
+## Session 2: signal returned stronger, and a 120 Hz comb turned up
+
+After the bench was rearranged the 28 MHz path came back at **41.8 dB SNR**,
+better than the 32.8 dB of milestone 1. Firmware unchanged and healthy
+(`miss=0` over 28 M interrupts, 45.44–45.49 baud, 927 repeats).
+
+### Decoder bug: two-peak rail detection fails on real traffic
+
+Rail detection reported a 127 Hz shift instead of 170 and produced garbage. It
+was finding the mark rail correctly and then taking the *second strongest
+peak* as space — but the beacon is deliberately mark-heavy (an all-mark LTRS
+preamble plus ~2 s of idle mark per repeat), so space sits ~6 dB below mark in
+an averaged periodogram and loses to noise humps.
+
+Fixed by not searching for two independent peaks at all: take the strongest
+line as one rail and let the *known* 170.02 Hz shift place the other, deciding
+only which side it falls on by comparing band power at ±shift. The shift is a
+design constant measured to 0.12 Hz — rediscovering it from noisy data was
+throwing away information we already had.
+
+### Decoder addition: sampling-instant scan
+
+The decoder now scans the sampling instant over ±0.3 bit and picks the offset
+that maximises the **eye opening** (mean |soft| at the data-bit instants).
+That metric does not depend on the decode being correct, so it cannot talk
+itself into a wrong answer the way "pick whatever decodes to the most
+plausible text" would. On a clean path it selects +0.02 bit, i.e. essentially
+zero — which is the check that the framing maths is right.
+
+### 120 Hz mains comb on the 10 m path
+
+The 28 MHz signal carries a comb of sidebands at exact multiples of ~120 Hz
+(2 × 60 Hz mains) centred on the mark rail:
+
+| offset from mark | level below mark |
+|---|---|
+| ±119.97 Hz | **1.6 dB** |
+| ±239.96 Hz | 5.7 dB |
+| ±359.94 Hz | 11.5 dB |
+
+Sidebands only 1.6 dB down is enormous. **This is the mechanism for the
+residual bit errors**: the mark rail's −120 Hz sideband lands 50 Hz from the
+space rail's centre, well inside the 45 Hz matched filter, so the space
+correlator responds while mark is being sent. Errors show up as single flipped
+bits, and they are easy to miss — space (00100) and E (00001) each losing one
+bit become code 0, which is NULL and vanishes silently rather than decoding as
+a wrong letter. `DE KD9PRC TEST` becomes `DEKD9PRC TEST`, not obvious garbage.
+
+The same comb is present on the 51.9 MHz image at only **−18 dB**, and that
+path decodes 100% clean. Since a clock modulation would give the image a
+*larger* deviation than the fundamental (image deviation is 0.649·Δ vs
+0.351·Δ for the fundamental) and an amplitude modulation would affect both
+equally, neither explains the fundamental being far worse. That points at the
+coupling path rather than the transmitter: the 28 MHz path is now most likely
+conducted, through shared USB power/ground wiring that also carries the mains
+ripple, while 52 MHz couples by radiation.
+
+Worth chasing with a different USB supply for the D1 Mini, or separating its
+power from the receiver's. It is not a firmware fault — the modulator output
+is identical on both paths.
+
 ## Why the signal is invisible on a normal waterfall (RBW)
 
 This one cost real confusion, so it is worth stating plainly: **a 33 dB SNR

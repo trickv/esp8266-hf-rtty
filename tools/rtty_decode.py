@@ -122,23 +122,30 @@ def find_rails(x, fs, expect_shift, search=800.0):
 
     sel = np.abs(freqs) <= search
     idx = np.flatnonzero(sel)
-    order = idx[np.argsort(-spec[idx])]
-    peaks = []
-    for i in order:
-        if all(abs(freqs[i] - freqs[j]) > expect_shift * 0.4 for j in peaks):
-            peaks.append(i)
-        if len(peaks) == 2:
-            break
-    if len(peaks) < 2:
-        return None
-    lo, hi = sorted(freqs[p] for p in peaks)
     nf = np.median(spec[idx])
-    snr = 10 * np.log10(min(spec[p] for p in peaks) / nf)
-    # Reject a detection that does not look like our signal rather than
-    # silently demodulating at whatever two noise humps won.
-    if abs((hi - lo) - expect_shift) > 0.3 * expect_shift or snr < 6.0:
-        print(f"  (rejected auto-detect: shift {hi-lo:.1f} Hz, "
-              f"weaker rail {snr:.1f} dB over noise)")
+
+    # Take the strongest line as one rail, then let the *known* shift place the
+    # other -- only its side is in question.  Hunting for two independent peaks
+    # fails on real traffic: the message is mark-heavy (an all-mark LTRS
+    # preamble plus seconds of idle mark), so the space rail can sit well below
+    # noise humps and the second-strongest peak is not it.
+    k = idx[np.argmax(spec[idx])]
+    f0 = freqs[k]
+
+    def band_power(fc, bw=30.0):
+        m = np.abs(freqs - fc) <= bw / 2
+        return spec[m].sum() / max(1, m.sum()) if m.any() else 0.0
+
+    up, dn = band_power(f0 + expect_shift), band_power(f0 - expect_shift)
+    lo, hi = (f0, f0 + expect_shift) if up >= dn else (f0 - expect_shift, f0)
+
+    strong = 10 * np.log10(spec[k] / nf)
+    partner = 10 * np.log10(max(up, dn) / nf)
+    print(f"  strongest rail {strong:.1f} dB over noise, "
+          f"partner at {'+' if up >= dn else '-'}{expect_shift:.1f} Hz "
+          f"is {partner:.1f} dB")
+    if strong < 8.0:
+        print("  (rejected auto-detect: no rail clearly above noise)")
         return None
     return lo, hi
 
@@ -153,8 +160,14 @@ def demod(x, fs, f_space, f_mark, baud):
     return m - s, nb
 
 
-def decode_stream(soft, nb, fs):
-    """Asynchronous ITA2 framing.  Returns (text, stats)."""
+def decode_stream(soft, nb, fs, offset=0.0):
+    """Asynchronous ITA2 framing.  Returns (text, (good, bad), eye).
+
+    `offset` shifts every sampling instant by that fraction of a bit relative
+    to the detected start edge.  `eye` is the mean |soft| at the data-bit
+    sampling instants -- a timing-quality metric that does not depend on the
+    decode being correct, so it can be maximised to find the right instant.
+    """
     # soft index i is centred at time (i + nb/2)/fs; shift so that index maps
     # to the *start* of its window and sampling maths stays readable.
     half = nb // 2
@@ -169,6 +182,7 @@ def decode_stream(soft, nb, fs):
     figs = False
     pos = 0
     good = bad = 0
+    eye_sum, eye_n = 0.0, 0
     limit = len(soft) + half
 
     while pos < limit - int(7.5 * nb):
@@ -185,22 +199,24 @@ def decode_stream(soft, nb, fs):
             break
 
         # start bit centre must still be space
-        if (at(edge + 0.5 * nb) or 0) > 0:
+        if (at(edge + (0.5 + offset) * nb) or 0) > 0:
             pos = edge + 1
             continue
 
         bits = []
         for k in range(5):
-            v = at(edge + (1.5 + k) * nb)
+            v = at(edge + (1.5 + k + offset) * nb)
             if v is None:
                 bits = None
                 break
             bits.append(1 if v > 0 else 0)
+            eye_sum += abs(v)
+            eye_n += 1
         if bits is None:
             break
 
         # stop element is 1.5 bits of mark; sample its middle
-        stop = at(edge + 6.75 * nb)
+        stop = at(edge + (6.75 + offset) * nb)
         if stop is None or stop <= 0:
             bad += 1
             pos = edge + 1  # bad frame, resync from just after this edge
@@ -219,7 +235,7 @@ def decode_stream(soft, nb, fs):
 
         pos = edge + int(7.0 * nb)  # just before the next start edge
 
-    return "".join(text), (good, bad)
+    return "".join(text), (good, bad), eye_sum / max(1, eye_n)
 
 
 def main():
@@ -272,18 +288,27 @@ def main():
     nb_f = fs / args.baud
     print(f"{nb_f:.2f} samples per bit at {args.baud} baud\n")
 
+    # Scan the sampling instant as well as the polarity.  Picking the offset by
+    # maximum eye opening is independent of whether the decode is right, so it
+    # cannot talk itself into a wrong answer.
+    offsets = np.arange(-0.30, 0.301, 0.02)
     best = None
     for name, (fs_, fm_) in (("normal", (f_space, f_mark)),
                              ("inverted", (f_mark, f_space))):
         soft, nb = demod(x, fs, fs_, fm_, args.baud)
-        text, (good, bad) = decode_stream(soft, nb, fs)
-        score = good - 2 * bad
-        print(f"  polarity {name:8s}: {good:3d} good frames, {bad:3d} bad")
-        if best is None or score > best[0]:
-            best = (score, name, text, good, bad)
+        rows = []
+        for off in offsets:
+            text, (good, bad), eye = decode_stream(soft, nb, fs, off)
+            rows.append((eye, off, text, good, bad))
+        eye, off, text, good, bad = max(rows, key=lambda r: r[0])
+        print(f"  polarity {name:8s}: best eye {eye:.1f} at offset "
+              f"{off:+.2f} bit -> {good:3d} good, {bad:3d} bad")
+        if best is None or eye > best[0]:
+            best = (eye, name, text, good, bad, off)
 
-    _, name, text, good, bad = best
-    print(f"\npolarity: {name}   frames: {good} good / {bad} bad "
+    _, name, text, good, bad, off = best
+    print(f"\npolarity: {name}   sampling offset: {off:+.2f} bit   "
+          f"frames: {good} good / {bad} bad "
           f"({100*good/max(1,good+bad):.1f}% clean)")
     print("\n--- decoded ---")
     print(text.replace("\r\n", "\n").replace("\r", "\n"))
