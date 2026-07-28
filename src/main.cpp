@@ -264,7 +264,10 @@ static int build_stream(const char *msg) {
 
 static OneWire g_ds(DS18B20_PIN);
 static uint32_t g_seq = 0;
-static bool g_ds_parasitic = false;
+// -1 unknown (no sensor answered), 0 external VDD, 1 parasitic.  Tri-state so
+// a failed read cannot be reported as "external", which would look like a
+// wiring fact rather than the absence of one.
+static int8_t g_ds_power = -1;
 
 #define TEMP_INVALID INT16_MIN
 
@@ -298,29 +301,62 @@ static void ds18b20_diagnose() {
     g_ds.reset();
     g_ds.skip();
     g_ds.write(0xB4);
-    g_ds_parasitic = (g_ds.read_bit() == 0);
+    g_ds_power = (g_ds.read_bit() == 0) ? 1 : 0;
     Serial.printf("  power: %s\n",
-                  g_ds_parasitic ? "PARASITIC (needs strong pull-up)"
-                                 : "external VDD");
+                  g_ds_power == 1 ? "PARASITIC (needs a 4.7k pull-up; VDD must "
+                                    "be tied to GND, not left floating)"
+                                  : "external VDD");
   }
 }
 
-// Temperature in tenths of a degree C, or TEMP_INVALID.
-static int16_t ds18b20_read_tenths() {
-  if (!g_ds.reset()) return TEMP_INVALID;  // no presence pulse: nothing there
-  g_ds.skip();                             // SKIP ROM -- single device on bus
-  // On parasitic power the bus must be driven hard during the conversion,
-  // which is what the second argument to write() does.
-  g_ds.write(0x44, g_ds_parasitic ? 1 : 0);  // CONVERT T
-  delay(800);                                // 12-bit conversion is 750 ms max
-  if (!g_ds.reset()) return TEMP_INVALID;
+static uint8_t g_ds_raw[9];  // last scratchpad, for the serial log
+
+// One conversion plus scratchpad read.  False on no-presence or bad CRC.
+static bool ds18b20_convert(int16_t *raw_out) {
+  g_ds_power = -1;                  // forget last time's answer
+  if (!g_ds.reset()) return false;  // no presence pulse: nothing there
+
+  // Ask the power mode on every read rather than trusting the boot-time probe.
+  // That probe only runs if a sensor answered at boot, so a sensor plugged in
+  // (or fixed) afterwards would keep the cached "external" answer and every
+  // parasitic conversion would quietly fail -- the bus must be driven hard for
+  // the whole conversion or the part browns out mid-measurement.
+  g_ds.skip();
+  g_ds.write(0xB4);  // READ POWER SUPPLY: parasitic devices answer with a 0
+  g_ds_power = (g_ds.read_bit() == 0) ? 1 : 0;
+
+  if (!g_ds.reset()) return false;
+  g_ds.skip();  // SKIP ROM -- single device on bus
+  // The second argument holds the line high for the conversion, which is what
+  // supplies a parasitically-powered part.
+  g_ds.write(0x44, g_ds_power == 1 ? 1 : 0);  // CONVERT T
+  delay(800);                                 // 12-bit conversion is 750 ms max
+  if (!g_ds.reset()) return false;
   g_ds.skip();
   g_ds.write(0xBE);  // READ SCRATCHPAD
-  uint8_t d[9];
-  for (int i = 0; i < 9; i++) d[i] = g_ds.read();
+  for (int i = 0; i < 9; i++) g_ds_raw[i] = g_ds.read();
   // Reject a bad read rather than transmit a plausible wrong number.
-  if (OneWire::crc8(d, 8) != d[8]) return TEMP_INVALID;
-  int16_t raw = (int16_t)(((uint16_t)d[1] << 8) | d[0]);  // 1/16 C, two's comp
+  if (OneWire::crc8(g_ds_raw, 8) != g_ds_raw[8]) return false;
+  *raw_out = (int16_t)(((uint16_t)g_ds_raw[1] << 8) | g_ds_raw[0]);  // 1/16 C
+  return true;
+}
+
+// The scratchpad powers up holding 0x0550, which decodes as a perfectly
+// plausible +85.0 C.  So a conversion that never ran does not look like a
+// failure -- it looks like a warm day.  On parasitic power that is the classic
+// symptom of the bus not sourcing the ~1.5 mA a conversion needs.
+#define DS_POR_RAW 0x0550
+
+// Temperature in tenths of a degree C, or TEMP_INVALID.
+static int16_t ds18b20_read_tenths() {
+  int16_t raw;
+  if (!ds18b20_convert(&raw)) return TEMP_INVALID;
+  if (raw == DS_POR_RAW) {
+    // Retry once: the first conversion after power-up legitimately can fail.
+    if (!ds18b20_convert(&raw)) return TEMP_INVALID;
+    // Still the reset value -- report an error rather than invent a reading.
+    if (raw == DS_POR_RAW) return TEMP_INVALID;
+  }
   int32_t t10 = (int32_t)raw * 10;
   return (int16_t)(t10 >= 0 ? (t10 + 8) / 16 : (t10 - 8) / 16);
 }
@@ -630,7 +666,13 @@ static void transmit_frame() {
   char msg[96];
   format_message(msg, sizeof msg);  // reads the DS18B20 with I2S stopped
   int codes = build_stream(msg);
-  Serial.printf("TX seq=%u \"%s\"\n", (unsigned)g_seq, msg);
+  Serial.printf("TX seq=%u \"%s\" (sensor power: %s)\n", (unsigned)g_seq, msg,
+                g_ds_power < 0    ? "unknown"
+                : g_ds_power == 1 ? "parasitic"
+                                  : "external");
+  Serial.printf("   scratchpad:");
+  for (int i = 0; i < 9; i++) Serial.printf(" %02X", g_ds_raw[i]);
+  Serial.printf("\n");
   Serial.printf("   %d codes, %u half-bits, %.2f s x%d\n", codes,
                 (unsigned)g_stream_len,
                 g_stream_len * (double)HALFBIT_WORDS / WORDS_PER_SEC,

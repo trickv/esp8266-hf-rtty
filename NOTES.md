@@ -566,16 +566,45 @@ booting at all, which presents as a dead board rather than a dead sensor.
 D2 (GPIO4) has no such role and would be the safer pin. `DS18B20_PIN` is a
 build flag so moving it needs no source edit.
 
-### Current status: nothing on the bus
+### Parasitic power: comms fine, conversions fail
 
-    DS18B20 bus scan on GPIO0 (D3):
-      presence pulse: NO -- nothing responding (check wiring/pull-up)
-      no devices enumerated
+After a loose wire was fixed the sensor enumerated cleanly:
 
-No presence pulse and no ROM codes, so the sensor is not talking at all. The
-bus scan distinguishes absent-sensor from bad-CRC from parasitic-power, which
-plain `T ERR` could not. Firmware is complete and transmitting `T ERR` frames
-correctly in the meantime — the error path is exercised and works.
+    presence pulse: YES
+    device 1 ROM: 28 77 56 2D 05 00 00 D2  (DS18B20, romcrc ok)
+    power: PARASITIC
+
+…and immediately produced `T 85.0C`, which is **not** a temperature. The
+scratchpad said why:
+
+    scratchpad: 50 05 4B 46 7F FF 0C 10 1C
+                ^^^^^ raw 0x0550 = +85.0 C, the power-on reset value
+                      ^^^^^ TH/TL alarms at factory defaults 75/70
+                            ^^ config 0x7F = 12-bit, factory default
+
+Every byte is at its power-on default and the CRC is valid. So 1-Wire
+communication is perfect and the **conversion never runs** — the classic
+symptom of parasitic power not sourcing the ~1.5 mA a conversion draws, when
+idle comms need only microamps.
+
+**This is the nastiest failure mode in the whole project**, because 0x0550
+decodes to a perfectly plausible +85.0 °C. Nothing looks broken. A beacon would
+happily transmit "85.0C" forever, with a valid checksum over it, and the
+checksum would be *correct* — it protects the link, not the sensor. So the
+firmware now treats an exact 0x0550 as suspect, retries once, and reports
+`T ERR` rather than inventing a reading.
+
+Fixes, best first:
+
+1. **Give it external power** — VDD (pin 3) to 3V3 instead of GND. One wire,
+   and it removes the entire failure class. No firmware change needed: the
+   power mode is re-probed on every read, so it adapts by itself.
+2. If it must stay parasitic: VDD *must* be tied to GND (not floating), and a
+   4.7 kΩ pull-up from DQ to 3V3 is required — the D1 mini's onboard 10 kΩ on
+   GPIO0 can only source ~0.33 mA, well under what a conversion needs.
+3. Marginal-current fallback: drop to 9-bit resolution (config 0x1F), which
+   converts in ~94 ms instead of 750 ms and needs far less charge — at the cost
+   of 0.5 °C steps.
 
 ## Spectral purity — read this before connecting an antenna
 
