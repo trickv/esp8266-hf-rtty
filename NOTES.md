@@ -419,7 +419,19 @@ itself into a wrong answer the way "pick whatever decodes to the most
 plausible text" would. On a clean path it selects +0.02 bit, i.e. essentially
 zero — which is the check that the framing maths is right.
 
-### 120 Hz mains comb on the 10 m path
+### 120 Hz mains comb on the 10 m path — visible, but NOT the cause of errors
+
+**Correction.** This section originally blamed the bit errors on the hum. That
+was wrong. The errors came from the broken rail detection above: with space
+placed 43 Hz off (mark−127 instead of mark−170), the mistuned matched filter
+both produced the errors *and* skewed the apparent best sampling instant to
++0.16 bit, which looked like corroborating evidence. With the rails placed
+correctly the offset lands at −0.02 bit and a 45 s capture decodes **177 frames,
+0 bad, seven consecutive perfect copies, zero error markers** — with the comb
+still fully present. The hum is real and clearly visible on a waterfall, but it
+is not currently costing any accuracy.
+
+Kept below because the measurement is still worth having.
 
 The 28 MHz signal carries a comb of sidebands at exact multiples of ~120 Hz
 (2 × 60 Hz mains) centred on the mark rail:
@@ -430,13 +442,16 @@ The 28 MHz signal carries a comb of sidebands at exact multiples of ~120 Hz
 | ±239.96 Hz | 5.7 dB |
 | ±359.94 Hz | 11.5 dB |
 
-Sidebands only 1.6 dB down is enormous. **This is the mechanism for the
-residual bit errors**: the mark rail's −120 Hz sideband lands 50 Hz from the
-space rail's centre, well inside the 45 Hz matched filter, so the space
-correlator responds while mark is being sent. Errors show up as single flipped
-bits, and they are easy to miss — space (00100) and E (00001) each losing one
-bit become code 0, which is NULL and vanishes silently rather than decoding as
-a wrong letter. `DE KD9PRC TEST` becomes `DEKD9PRC TEST`, not obvious garbage.
+Sidebands only 1.6 dB down is enormous, and the mark rail's −120 Hz component
+does land 50 Hz from the space rail's centre, inside the 45 Hz matched filter.
+That is a real hazard — it just is not, in fact, what was breaking the decode.
+
+The genuinely useful lesson from chasing it is about the *failure mode*: a
+single flipped bit turns SPACE (00100) or E (00001) into code 0, which is NULL
+and **vanishes silently** rather than decoding as a wrong letter. So
+`DE KD9PRC TEST` reads as `DEKD9PRC TEST` and looks like a clean decode with a
+typo, not like corruption. The decoder now prints `_` for any undefined code so
+this cannot hide.
 
 The same comb is present on the 51.9 MHz image at only **−18 dB**, and that
 path decodes 100% clean. Since a clock modulation would give the image a
@@ -493,6 +508,74 @@ and it reuses the existing tone-table machinery rather than stopping I2S.
 Two frequencies 5 kHz apart so it shows up whether the display is zoomed in on
 28.100 or looking wider, and neither lands on a DC spike at 28.100. Slot timing
 is counted in emitted words like everything else, so it is 5.000 s exactly.
+
+## Milestone 4 — DS18B20 telemetry (firmware done, sensor not responding yet)
+
+Sensor changed from the planned DHT22 to a **DS18B20 1-Wire on D3 = GPIO0**, so
+the frame carries temperature only — there is no humidity to report.
+
+### Frame format, and why it is not the one in the brief
+
+    DE KD9PRC T 23.4C SEQ 0042 CK 37
+
+The brief asked for `DE KD9PRC T=23.4C H=51% #0042`. Three forced changes:
+
+- **No `=` and no `%` exist in ITA2.** Neither character is in the Baudot
+  figures set at all, so they cannot be transmitted.
+- **No humidity** from a DS18B20.
+- `#` was avoided deliberately — see the table note below.
+
+The frame uses only letters, digits, space, `.` and `-`. Every one of those is
+identical between the US TTY and international ITA2 figure tables, so no
+receiver can disagree about them. Callsign appears in every frame as required.
+
+The trailing `CK nn` is the sum of the preceding characters mod 100. Telemetry
+needs it in a way that `DE KD9PRC TEST` did not: a single flipped bit turns
+`23.4C` into a *plausible wrong temperature*, which is worse than obvious
+garbage because nothing looks amiss. Each frame is also sent twice.
+
+### Bug found while writing this: three FIGURES codes disagreed with fldigi
+
+The figures table had code 9 as `$`, 17 as `"` and 20 as `#`. The US TTY layout
+that fldigi implements has 9 as a non-printing WRU control, 17 as `+` and 20 as
+`$`. Since the transmitter and my decoder shared the same wrong table, they
+agreed with each other perfectly and would have disagreed with fldigi on
+exactly those three characters — the one thing the milestone is meant to prove.
+Fixed in both, and `tools/check_ita2.py` still passes.
+
+### Transmit cycle
+
+Every 3 minutes: read the sensor, build the frame, start I2S, send it twice,
+stop I2S. Between frames the serialiser is genuinely stopped and GPIO3 is
+parked as an input, so nothing is radiated — not a silence buffer.
+
+Stopping also matters for the sensor: 1-Wire needs microsecond timing, and the
+EOF interrupt fires at 2.7–6.1 kHz while transmitting. Reading with the
+transmitter halted sidesteps the conflict entirely rather than trying to make
+the two coexist.
+
+Measured: 44 codes, 690 half-bits, 7.59 s per repeat, `miss=0`.
+
+### GPIO0 is a working but awkward choice
+
+D3 is GPIO0, the boot-mode strap: it must be HIGH at reset or the chip enters
+the flash bootloader. 1-Wire idles high through its pull-up and the D1 mini
+already carries 10k on this pin, so booting is unaffected in normal operation —
+but any sensor or wiring fault that holds the line low will stop the board
+booting at all, which presents as a dead board rather than a dead sensor.
+D2 (GPIO4) has no such role and would be the safer pin. `DS18B20_PIN` is a
+build flag so moving it needs no source edit.
+
+### Current status: nothing on the bus
+
+    DS18B20 bus scan on GPIO0 (D3):
+      presence pulse: NO -- nothing responding (check wiring/pull-up)
+      no devices enumerated
+
+No presence pulse and no ROM codes, so the sensor is not talking at all. The
+bus scan distinguishes absent-sensor from bad-CRC from parasitic-power, which
+plain `T ERR` could not. Firmware is complete and transmitting `T ERR` frames
+correctly in the meantime — the error path is exercised and works.
 
 ## Spectral purity — read this before connecting an antenna
 

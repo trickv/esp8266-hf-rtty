@@ -6,8 +6,9 @@
 // phase-continuous.  Modulation is done by repointing DMA descriptors from the
 // EOF interrupt; the CPU never touches the pin.
 //
-// Three builds from this one source (see platformio.ini):
-//   env:d1_mini -- MODE_RTTY:   45.45 baud ITA2 RTTY beacon (the real thing)
+// Four builds from this one source (see platformio.ini):
+//   env:d1_mini -- MODE_TELEMETRY: DS18B20 frame every 3 minutes (deliverable)
+//   env:rtty    -- MODE_RTTY:   fixed "DE KD9PRC TEST" loop
 //   env:finder  -- MODE_FINDER: keyed carrier, for locating the signal on a
 //                  waterfall when resolution bandwidth is hiding it
 //   env:tones   -- MODE_TONES:  steady mark / steady space / toggle, for
@@ -18,6 +19,7 @@
 
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
+#include <OneWire.h>  // DS18B20; included unconditionally so the LDF sees it
 
 extern "C" {
 #include <eagle_soc.h>
@@ -27,12 +29,18 @@ extern "C" {
 
 #include "i2s_regs.h"
 
-#define MODE_RTTY 0
-#define MODE_FINDER 1
-#define MODE_TONES 2
+#define MODE_RTTY 0      // fixed "DE KD9PRC TEST" loop
+#define MODE_FINDER 1    // keyed carrier, for finding the signal
+#define MODE_TONES 2     // steady rails, for recalibration
+#define MODE_TELEMETRY 3 // DS18B20 frame every 3 minutes (the deliverable)
 #ifndef BEACON_MODE
-#define BEACON_MODE MODE_RTTY
+#define BEACON_MODE MODE_TELEMETRY
 #endif
+
+// Telemetry and the fixed-text beacon share the rails, the ITA2 tables and the
+// half-bit stream builder; only the message and the transmit cadence differ.
+#define MODE_IS_RTTY_LIKE \
+  (BEACON_MODE == MODE_RTTY || BEACON_MODE == MODE_TELEMETRY)
 
 // I2S bit clock: 160 MHz PLL / CLKM_DIV(2) / BCK_DIV(1).
 static const uint32_t FBIT_NOMINAL_HZ = 80000000UL;
@@ -105,7 +113,7 @@ static uint32_t g_space[SPACE_WORDS];
 // Mode-specific modulators
 // ---------------------------------------------------------------------------
 
-#if BEACON_MODE == MODE_RTTY
+#if MODE_IS_RTTY_LIKE
 
 #define BEACON_TEXT "DE KD9PRC TEST"
 
@@ -115,7 +123,16 @@ static uint32_t g_space[SPACE_WORDS];
 // character lands on exactly 165.00 ms.
 #define HALFBIT_WORDS 27500u
 #define ACC_THRESHOLD HALFBIT_WORDS
+
+#if BEACON_MODE == MODE_TELEMETRY
+// Telemetry stops the transmitter between frames, so the tail only has to
+// separate the two repeats of one frame.
+#define IDLE_HALFBITS 30
+#define STREAM_MAX 1536  // the telemetry message is ~50 codes = ~750 half-bits
+#else
 #define IDLE_HALFBITS 180  // ~2 s of mark between repeats
+#define STREAM_MAX 1024
+#endif
 
 // ITA2 / Baudot, indexed by the 5-bit code assembled with the
 // FIRST-TRANSMITTED bit as the LSB.  Writing the table this way (rather than
@@ -127,10 +144,16 @@ static const char kLetters[32] = {
     '\r', 'D', 'R',  'J', 'N', 'F', 'C', 'K',
     'T',  'Z', 'L',  'W', 'H', 'Y', 'P', 'Q',
     'O',  'B', 'G',  0,   'M', 'X', 'V', 0};
+// US TTY layout, matching fldigi's table exactly.  Three slots differ between
+// this and "international" ITA2 and they were wrong here before: code 9 is a
+// non-printing WRU control (not '$'), code 17 is '+' (not '"'), and code 20 is
+// '$' (not '#').  Getting these wrong would decode fine against our own
+// receiver and disagree with fldigi -- which is precisely the interop that
+// matters.  The beacon text avoids all three regardless.
 static const char kFigures[32] = {
     0,    '3', '\n', '-',  ' ', '\'', '8', '7',
-    '\r', '$', '4',  '\a', ',', '!',  ':', '(',
-    '5',  '"', ')',  '2',  '#', '6',  '0', '1',
+    '\r', 0,   '4',  '\a', ',', '!',  ':', '(',
+    '5',  '+', ')',  '2',  '$', '6',  '0', '1',
     '9',  '?', '&',  0,    '.', '/',  ';', 0};
 #define ITA2_FIGS 27
 #define ITA2_LTRS 31
@@ -140,7 +163,6 @@ static const char kFigures[32] = {
 
 // The whole repeating transmission, precomputed one entry per half-bit, so
 // the ISR is a table lookup and nothing more.
-#define STREAM_MAX 1024
 static uint8_t g_stream[STREAM_MAX];
 static uint16_t g_stream_len = 0;
 static volatile uint16_t g_pos = 0;
@@ -223,6 +245,112 @@ static int build_stream(const char *msg) {
   push_hb(TONE_MARK, IDLE_HALFBITS);  // idle mark between repeats
   return chars;
 }
+
+#if BEACON_MODE == MODE_TELEMETRY
+
+// DS18B20 on D3.  On a WeMos D1 mini D3 is GPIO0, which is also the boot-mode
+// strap: it must be HIGH at reset or the chip enters the flash bootloader.
+// 1-Wire is open-drain and idles high through its pull-up (the D1 mini already
+// carries 10k on this pin), so normal booting is unaffected -- but a sensor or
+// wiring fault that holds the line low will stop the board booting at all.
+// Overridable so the sensor can be moved without editing source:
+//   pio run -e d1_mini -t upload --project-option="build_flags=-DDS18B20_PIN=4"
+// D1 mini pin map: D1=GPIO5 D2=GPIO4 D3=GPIO0 D4=GPIO2 D5=GPIO14 D6=GPIO12
+#ifndef DS18B20_PIN
+#define DS18B20_PIN 0  // D3
+#endif
+#define TX_INTERVAL_MS 180000u  // 3 minutes
+#define FRAME_REPEATS 2         // each frame twice; cheap insurance vs the hum
+
+static OneWire g_ds(DS18B20_PIN);
+static uint32_t g_seq = 0;
+static bool g_ds_parasitic = false;
+
+#define TEMP_INVALID INT16_MIN
+
+// One-time bus survey.  "T ERR" alone cannot distinguish an absent sensor from
+// a miswired one from a bad CRC, so say which it is.
+static void ds18b20_diagnose() {
+  Serial.printf("DS18B20 bus scan on GPIO%d (D3):\n", DS18B20_PIN);
+  uint8_t present = g_ds.reset();
+  Serial.printf("  presence pulse: %s\n",
+                present ? "YES"
+                        : "NO -- nothing responding (check wiring/pull-up)");
+
+  g_ds.reset_search();
+  uint8_t rom[8];
+  int n = 0;
+  while (g_ds.search(rom)) {
+    n++;
+    Serial.printf("  device %d ROM:", n);
+    for (int i = 0; i < 8; i++) Serial.printf(" %02X", rom[i]);
+    const char *fam = rom[0] == 0x28   ? "DS18B20"
+                      : rom[0] == 0x10 ? "DS18S20"
+                      : rom[0] == 0x22 ? "DS1822"
+                                       : "unknown family";
+    Serial.printf("  (%s, romcrc %s)\n", fam,
+                  OneWire::crc8(rom, 7) == rom[7] ? "ok" : "BAD");
+  }
+  if (!n) Serial.printf("  no devices enumerated\n");
+
+  if (present) {
+    // READ POWER SUPPLY: a device on parasitic power answers with a 0 bit.
+    g_ds.reset();
+    g_ds.skip();
+    g_ds.write(0xB4);
+    g_ds_parasitic = (g_ds.read_bit() == 0);
+    Serial.printf("  power: %s\n",
+                  g_ds_parasitic ? "PARASITIC (needs strong pull-up)"
+                                 : "external VDD");
+  }
+}
+
+// Temperature in tenths of a degree C, or TEMP_INVALID.
+static int16_t ds18b20_read_tenths() {
+  if (!g_ds.reset()) return TEMP_INVALID;  // no presence pulse: nothing there
+  g_ds.skip();                             // SKIP ROM -- single device on bus
+  // On parasitic power the bus must be driven hard during the conversion,
+  // which is what the second argument to write() does.
+  g_ds.write(0x44, g_ds_parasitic ? 1 : 0);  // CONVERT T
+  delay(800);                                // 12-bit conversion is 750 ms max
+  if (!g_ds.reset()) return TEMP_INVALID;
+  g_ds.skip();
+  g_ds.write(0xBE);  // READ SCRATCHPAD
+  uint8_t d[9];
+  for (int i = 0; i < 9; i++) d[i] = g_ds.read();
+  // Reject a bad read rather than transmit a plausible wrong number.
+  if (OneWire::crc8(d, 8) != d[8]) return TEMP_INVALID;
+  int16_t raw = (int16_t)(((uint16_t)d[1] << 8) | d[0]);  // 1/16 C, two's comp
+  int32_t t10 = (int32_t)raw * 10;
+  return (int16_t)(t10 >= 0 ? (t10 + 8) / 16 : (t10 - 8) / 16);
+}
+
+// ITA2 has no '=' and no '%', so the brief's "T=23.4C H=51%" cannot be sent
+// literally -- and a DS18B20 has no humidity to report anyway.  Restricting
+// the frame to letters, digits, space, '.' and '-' also keeps every character
+// identical between the US TTY and international ITA2 figure tables, so fldigi
+// cannot disagree with us about any of it.
+//
+// The trailing checksum is what makes a corrupted reading detectable: a single
+// flipped bit turns "23.4C" into a plausible wrong temperature, which is worse
+// than obvious garbage.
+static void format_message(char *out, size_t n) {
+  int16_t t10 = ds18b20_read_tenths();
+  char body[80];
+  unsigned seq = (unsigned)(g_seq % 10000);
+  if (t10 == TEMP_INVALID) {
+    snprintf(body, sizeof body, "DE KD9PRC T ERR SEQ %04u", seq);
+  } else {
+    int a = t10 < 0 ? -t10 : t10;
+    snprintf(body, sizeof body, "DE KD9PRC T %s%d.%dC SEQ %04u",
+             t10 < 0 ? "-" : "", a / 10, a % 10, seq);
+  }
+  unsigned sum = 0;
+  for (const char *p = body; *p; p++) sum += (unsigned char)*p;
+  snprintf(out, n, "%s CK %02u", body, sum % 100);
+}
+
+#endif  // MODE_TELEMETRY
 
 #elif BEACON_MODE == MODE_FINDER
 
@@ -458,6 +586,19 @@ static void i2s_dds_start() {
   SET_PERI_REG_MASK(I2SCONF, I2S_I2S_TX_START);
 }
 
+// Stop the serialiser and park the pin.  Telemetry idles for ~3 minutes
+// between frames, so this genuinely stops radiating rather than emitting a
+// silence buffer, and it also lets the DS18B20 be read without a few-kHz EOF
+// interrupt fighting 1-Wire's microsecond timing.
+static void i2s_dds_stop() {
+  CLEAR_PERI_REG_MASK(I2SCONF, I2S_I2S_TX_START);
+  SET_PERI_REG_MASK(SLC_RX_LINK, SLC_RXLINK_STOP);
+  ets_isr_mask(1 << ETS_SLC_INUM);
+  WRITE_PERI_REG(SLC_INT_ENA, 0);
+  WRITE_PERI_REG(SLC_INT_CLR, 0xffffffff);
+  pinMode(3, INPUT);  // GPIO3 back to a plain input: no RF while idle
+}
+
 // ---------------------------------------------------------------------------
 
 // The ISR writes descriptor word 0 as a raw uint32.  If the compiler ever laid
@@ -481,14 +622,43 @@ static bool check_desc_packing() {
 
 static uint32_t g_next_report = 0;
 
+#if BEACON_MODE == MODE_TELEMETRY
+static uint32_t g_next_tx = 0;
+
+// Read the sensor, build the frame, transmit it FRAME_REPEATS times, stop.
+static void transmit_frame() {
+  char msg[96];
+  format_message(msg, sizeof msg);  // reads the DS18B20 with I2S stopped
+  int codes = build_stream(msg);
+  Serial.printf("TX seq=%u \"%s\"\n", (unsigned)g_seq, msg);
+  Serial.printf("   %d codes, %u half-bits, %.2f s x%d\n", codes,
+                (unsigned)g_stream_len,
+                g_stream_len * (double)HALFBIT_WORDS / WORDS_PER_SEC,
+                FRAME_REPEATS);
+  if (g_stream_len >= STREAM_MAX)
+    Serial.printf("   WARNING: stream truncated at STREAM_MAX\n");
+
+  g_pos = 0;
+  g_reps = 0;
+  g_cur_tone = next_tone();
+  i2s_dds_start();
+  while (g_reps < FRAME_REPEATS) delay(5);
+  i2s_dds_stop();
+  g_seq++;
+  Serial.printf("   done, eof=%u miss=%u heap=%u\n", (unsigned)g_eof_count,
+                (unsigned)g_desc_miss, ESP.getFreeHeap());
+}
+#endif
+
 void setup() {
   // TX-only: GPIO3/RX is about to become the RF output pin.
   Serial.begin(115200, SERIAL_8N1, SERIAL_TX_ONLY);
   delay(200);
   Serial.printf("\n\nESP8266 HF beacon / KD9PRC -- mode %d (%s)\n", BEACON_MODE,
-                BEACON_MODE == MODE_RTTY     ? "RTTY"
-                : BEACON_MODE == MODE_FINDER ? "FINDER"
-                                             : "TONES");
+                BEACON_MODE == MODE_RTTY      ? "RTTY"
+                : BEACON_MODE == MODE_FINDER  ? "FINDER"
+                : BEACON_MODE == MODE_TONES   ? "TONES"
+                                              : "TELEMETRY");
   Serial.printf("I2S bit clock %.0f Hz measured (%.2f ppm vs nominal %u)\n",
                 FBIT_CAL_HZ, CAL_PPM, (unsigned)FBIT_NOMINAL_HZ);
 
@@ -528,16 +698,18 @@ void setup() {
   g_cur_tone = TONE_MARK;
 #endif
 
+#if MODE_IS_RTTY_LIKE
+  Serial.printf("half-bit %u words = %.5f ms -> %.5f baud, char %.2f ms\n",
+                (unsigned)HALFBIT_WORDS, HALFBIT_WORDS / WORDS_PER_SEC * 1e3,
+                WORDS_PER_SEC / (2.0 * HALFBIT_WORDS),
+                7.5 * 2 * HALFBIT_WORDS / WORDS_PER_SEC * 1e3);
+#endif
 #if BEACON_MODE == MODE_RTTY
   int chars = build_stream(BEACON_TEXT);
   Serial.printf("message \"%s\"\n", BEACON_TEXT);
   Serial.printf("ITA2: %d chars -> %u half-bits, %.2f s per repeat\n", chars,
                 (unsigned)g_stream_len,
                 g_stream_len * (double)HALFBIT_WORDS / WORDS_PER_SEC);
-  Serial.printf("half-bit %u words = %.5f ms -> %.5f baud, char %.2f ms\n",
-                (unsigned)HALFBIT_WORDS, HALFBIT_WORDS / WORDS_PER_SEC * 1e3,
-                WORDS_PER_SEC / (2.0 * HALFBIT_WORDS),
-                7.5 * 2 * HALFBIT_WORDS / WORDS_PER_SEC * 1e3);
   if (g_stream_len >= STREAM_MAX)
     Serial.printf("WARNING: stream truncated at STREAM_MAX\n");
   g_pos = 0;
@@ -551,18 +723,37 @@ void setup() {
     delay(1000);
   }
 
+#if BEACON_MODE == MODE_TELEMETRY
+  Serial.printf("DS18B20 on GPIO%d (D3), frame every %u s, %d repeats each\n",
+                DS18B20_PIN, (unsigned)(TX_INTERVAL_MS / 1000), FRAME_REPEATS);
+  Serial.printf("idle between frames: I2S stopped, GPIO3 parked as input\n");
+  pinMode(3, INPUT);
+  ds18b20_diagnose();
+  g_next_tx = millis();  // first frame immediately
+#else
   i2s_dds_start();
   Serial.printf("I2S running.\n");
+#endif
   g_next_report = millis() + 10000;
 }
 
 void loop() {
+#if BEACON_MODE == MODE_TELEMETRY
+  if ((int32_t)(millis() - g_next_tx) >= 0) {
+    transmit_frame();
+    g_next_tx = millis() + TX_INTERVAL_MS;
+    Serial.printf("   next frame in %u s\n",
+                  (unsigned)(TX_INTERVAL_MS / 1000));
+  }
+  delay(50);
+  return;
+#else
   static uint32_t last_steps = 0, last_ms = 0;
   if ((int32_t)(millis() - g_next_report) >= 0) {
     uint32_t now = millis(), steps = g_step_count;
     double rate =
         last_ms ? (steps - last_steps) * 1000.0 / (now - last_ms) : 0.0;
-#if BEACON_MODE == MODE_RTTY
+#if MODE_IS_RTTY_LIKE
     Serial.printf(
         "[%6lus] reps=%u pos=%u/%u %.3f halfbit/s (%.4f baud) eof=%u miss=%u\n",
         (unsigned long)(now / 1000), (unsigned)g_reps, (unsigned)g_pos,
@@ -584,4 +775,5 @@ void loop() {
     g_next_report = now + 10000;
   }
   delay(10);
+#endif
 }

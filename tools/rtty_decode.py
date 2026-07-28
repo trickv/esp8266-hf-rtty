@@ -32,10 +32,12 @@ LETTERS = [
     "T",  "Z", "L",  "W", "H", "Y", "P", "Q",
     "O",  "B", "G",  "",  "M", "X", "V", "",
 ]
+# US TTY layout, matching fldigi. Code 9 is a non-printing WRU control,
+# 17 is '+' and 20 is '$' -- see the note on kFigures in src/main.cpp.
 FIGURES = [
     "",   "3", "\n", "-",  " ", "'", "8", "7",
-    "\r", "$", "4",  "\a", ",", "!", ":", "(",
-    "5",  '"', ")",  "2",  "#", "6", "0", "1",
+    "\r", "",  "4",  "\a", ",", "!", ":", "(",
+    "5",  "+", ")",  "2",  "$", "6", "0", "1",
     "9",  "?", "&",  "",   ".", "/", ";", "",
 ]
 FIGS, LTRS = 27, 31
@@ -230,8 +232,12 @@ def decode_stream(soft, nb, fs, offset=0.0):
             figs = False
         else:
             ch = (FIGURES if figs else LETTERS)[code]
-            if ch and ch != "\x00":
-                text.append(ch)
+            # An undefined code means a corrupted character.  Show it rather
+            # than dropping it: the beacon never sends one, and a single bit
+            # error turns SPACE (00100) or E (00001) into code 0, which would
+            # otherwise silently *shorten* the text -- "DE KD9PRC TEST" reads
+            # as "DEKD9PRC TEST" and looks like a clean decode.
+            text.append(ch if ch and ch != "\x00" else "_")
 
         pos = edge + int(7.0 * nb)  # just before the next start edge
 
