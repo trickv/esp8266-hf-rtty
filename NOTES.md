@@ -642,13 +642,47 @@ Fixes, best first:
 
 1. **Give it external power** — VDD (pin 3) to 3V3 instead of GND. One wire,
    and it removes the entire failure class. No firmware change needed: the
-   power mode is re-probed on every read, so it adapts by itself.
+   power mode is re-probed on every read, so it adapts by itself. **This is
+   what fixed it.** Keep the pull-up on DQ — it is required in every mode,
+   parasitic or not, because 1-Wire is open-drain and the resistor is the only
+   thing that returns the line high. With external power its value stops
+   mattering much, since it only carries signalling and not the chip's supply.
 2. If it must stay parasitic: VDD *must* be tied to GND (not floating), and a
    4.7 kΩ pull-up from DQ to 3V3 is required — the D1 mini's onboard 10 kΩ on
    GPIO0 can only source ~0.33 mA, well under what a conversion needs.
 3. Marginal-current fallback: drop to 9-bit resolution (config 0x1F), which
    converts in ~94 ms instead of 750 ms and needs far less charge — at the cost
    of 0.5 °C steps.
+
+### Milestone 4 result — real telemetry, over the air, decoded
+
+With VDD on 3V3 the sensor reads 19.56 °C identically across three consecutive
+boots, `power: external VDD`, and a 9-bit config write sticks. Captured off the
+air and decoded:
+
+    decoded:   DE KD9PRC T 19.6C SEQ 0000 CK 08
+    beacon:    DE KD9PRC T 19.6C SEQ 0000 CK 08
+    frames:    82 good / 0 bad (100.0% clean), sampling offset +0.02 bit
+
+Independently verified end to end:
+
+    scratchpad 39 01 -> raw 0x0139 = 313/16 = 19.5625 C -> 19.6 C
+    checksum: sum("DE KD9PRC T 19.6C SEQ 0000") = 1508, mod 100 = 08  MATCH
+
+Frame is 49 codes, 765 half-bits, 8.42 s, sent twice every 3 minutes.
+
+### Decoder needed a squelch once the beacon went intermittent
+
+The first successful telemetry decode reported "68.3% clean" and printed pages
+of garbage after the real text. Nothing was wrong: the beacon transmits ~17 s
+out of every 180, so most of the capture is silence, and the framer happily
+finds "characters" in noise — enough of them pass the stop-bit check to look
+like a decode. `--squelch` now rejects frames whose tones fall below a fraction
+of the 90th-percentile signal level, which is scale-free so there is no
+absolute threshold to tune. Same capture then reads 82 good / 0 bad.
+
+Worth remembering generally: **a framing decoder run over noise does not
+produce silence, it produces confident nonsense.**
 
 ## Spectral purity — read this before connecting an antenna
 

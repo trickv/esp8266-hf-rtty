@@ -162,7 +162,7 @@ def demod(x, fs, f_space, f_mark, baud):
     return m - s, nb
 
 
-def decode_stream(soft, nb, fs, offset=0.0):
+def decode_stream(soft, nb, fs, offset=0.0, squelch=0.0):
     """Asynchronous ITA2 framing.  Returns (text, (good, bad), eye).
 
     `offset` shifts every sampling instant by that fraction of a bit relative
@@ -205,17 +205,28 @@ def decode_stream(soft, nb, fs, offset=0.0):
             pos = edge + 1
             continue
 
-        bits = []
+        bits, mags = [], []
         for k in range(5):
             v = at(edge + (1.5 + k + offset) * nb)
             if v is None:
                 bits = None
                 break
             bits.append(1 if v > 0 else 0)
-            eye_sum += abs(v)
-            eye_n += 1
+            mags.append(abs(v))
         if bits is None:
             break
+
+        # Squelch: the telemetry beacon transmits for ~17 s every 3 minutes, so
+        # most of a capture is silence.  Without this the framer happily finds
+        # "characters" in noise -- they even pass the stop-bit check often
+        # enough to look like a decode, which makes the clean-frame percentage
+        # meaningless.  Only count frames whose tones actually stand up.
+        conf = sum(mags) / len(mags)
+        if conf < squelch:
+            pos = edge + 1
+            continue
+        eye_sum += sum(mags)
+        eye_n += len(mags)
 
         # stop element is 1.5 bits of mark; sample its middle
         stop = at(edge + (6.75 + offset) * nb)
@@ -260,6 +271,9 @@ def main():
     ap.add_argument("--sdr-center", type=float,
                     help="tuned centre of --file (defaults to the computed one)")
     ap.add_argument("--keep", help="keep the capture here")
+    ap.add_argument("--squelch", type=float, default=0.25,
+                    help="reject frames whose tones are below this fraction of "
+                         "the 90th-percentile signal level (0 disables)")
     args = ap.parse_args()
 
     sdr_center = args.center - args.offset
@@ -302,9 +316,12 @@ def main():
     for name, (fs_, fm_) in (("normal", (f_space, f_mark)),
                              ("inverted", (f_mark, f_space))):
         soft, nb = demod(x, fs, fs_, fm_, args.baud)
+        # Threshold from the loud end of the distribution, so it scales with
+        # signal level instead of being an absolute number to tune.
+        squelch = args.squelch * float(np.percentile(np.abs(soft), 90))
         rows = []
         for off in offsets:
-            text, (good, bad), eye = decode_stream(soft, nb, fs, off)
+            text, (good, bad), eye = decode_stream(soft, nb, fs, off, squelch)
             rows.append((eye, off, text, good, bad))
         eye, off, text, good, bad = max(rows, key=lambda r: r[0])
         print(f"  polarity {name:8s}: best eye {eye:.1f} at offset "
