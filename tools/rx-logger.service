@@ -1,0 +1,40 @@
+# Reboot-proof supervision for the receive logger.
+#
+# run_logger.sh restarts the logger if it crashes, but dies with the machine --
+# a reboot silently ends the run, which is the worst time to find out during
+# field testing.  systemd covers both: Restart=always replaces the shell
+# supervisor entirely, so do not run both.
+#
+# Install (adjust User/paths if your home is elsewhere):
+#   sudo cp tools/rx-logger.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rx-logger
+#
+# Then:
+#   systemctl status rx-logger
+#   journalctl -u rx-logger -f          # or: tail -f data/logger.out
+#   sudo systemctl stop rx-logger
+#
+# Stop the shell supervisor first so the two do not fight over the SDR:
+#   pkill -f 'run_logger[.]sh'; pkill -f 'rx_logger[.]py'
+
+[Unit]
+Description=ESP8266 HF RTTY beacon receive logger (KD9PRC)
+After=network.target
+
+[Service]
+Type=simple
+User=trick
+WorkingDirectory=/home/trick/esp8266-hf-rtty
+ExecStart=/usr/bin/python3 /home/trick/esp8266-hf-rtty/tools/rx_logger.py
+Restart=always
+RestartSec=5
+# The USB dongle may not have enumerated yet on a cold boot; a few quick
+# restarts are normal and harmless, so do not let the default rate limit
+# give up permanently.
+StartLimitIntervalSec=0
+StandardOutput=append:/home/trick/esp8266-hf-rtty/data/logger.out
+StandardError=append:/home/trick/esp8266-hf-rtty/data/logger.out
+
+[Install]
+WantedBy=multi-user.target
