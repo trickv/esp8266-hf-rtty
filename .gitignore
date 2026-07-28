@@ -16,3 +16,6 @@ serial.log
 __pycache__/
 *.pyc
 .DS_Store
+
+# Receive logs live only on the Pi
+data/

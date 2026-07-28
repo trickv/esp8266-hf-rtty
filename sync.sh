@@ -13,8 +13,11 @@ HOST=vs1.local
 DEST=esp8266-hf-rtty
 PIO='~/.pio-venv/bin/pio'
 
+# --exclude data is load-bearing: --delete would otherwise wipe the receive
+# database and CSV, which only ever exist on the remote.
 rsync -a --delete \
     --exclude reference --exclude .pio --exclude .git --exclude serial.log \
+    --exclude data \
     platformio.ini src tools NOTES.md "$HOST:$DEST/"
 
 [ "$1" = "sync" ] && exit 0

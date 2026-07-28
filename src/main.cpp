@@ -259,7 +259,13 @@ static int build_stream(const char *msg) {
 #ifndef DS18B20_PIN
 #define DS18B20_PIN 0  // D3
 #endif
+// Overridable: 3 minutes is right for a deployed beacon, but far too slow when
+// comparing antennas -- each data point costs 3 minutes of standing still.
+//   pio run -t upload --project-option="build_flags=-DBEACON_MODE=3 \
+//                                       -DTX_INTERVAL_MS=30000"
+#ifndef TX_INTERVAL_MS
 #define TX_INTERVAL_MS 180000u  // 3 minutes
+#endif
 #define FRAME_REPEATS 2         // each frame twice; cheap insurance vs the hum
 
 static OneWire g_ds(DS18B20_PIN);

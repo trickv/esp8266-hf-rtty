@@ -684,6 +684,55 @@ absolute threshold to tune. Same capture then reads 82 good / 0 bad.
 Worth remembering generally: **a framing decoder run over noise does not
 produce silence, it produces confident nonsense.**
 
+## Continuous receive logging (for antenna and range work)
+
+`tools/rx_logger.py` streams from the SDR and logs every decoded frame to
+SQLite (`data/rx.db`) plus a CSV mirror (`data/rx.csv`).
+`tools/run_logger.sh` supervises it and restarts on any exit.
+
+    setsid nohup ./tools/run_logger.sh </dev/null >/dev/null 2>&1 &
+    tail -f data/logger.out
+    python3 tools/rx_stats.py --since 60 --bucket 5
+
+Per frame: UTC timestamp, full sentence, soft-decision SNR, rail SNR, parsed
+seq and temperature, measured mark frequency and shift, sampling offset,
+polarity — and **`checksum_ok`, which is the column that matters**. "Frames
+heard" and "frames heard intact" diverge quickly at range, and a frame whose
+checksum fails is one whose temperature you cannot trust.
+
+A `windows` table records every processed window even when nothing decodes, so
+a gap in the frame log is unambiguous: transmitter off, or receiver deaf.
+
+### It streams rather than taking repeated captures
+
+The beacon transmits ~17 s in every 180. A capture-then-process loop spends its
+processing time deaf and would miss transmissions outright, so rtl_sdr runs
+continuously into a pipe and IQ is mixed and decimated as it arrives. Windows
+of 50 s step by 25 s; the 25 s overlap exceeds one whole transmission, so every
+transmission lands complete in at least one window.
+
+### Two things had to be fixed before it was usable
+
+**The decoder was slower than real time.** Hunting edges and sampling bits one
+at a time in Python took 31 s to process 24.7 s of capture, and the offset ×
+polarity search runs the decoder dozens of times per window. Vectorising edge
+detection and evaluating every candidate frame with array gathers — leaving
+only the inherently sequential "skip past the character just accepted" as a
+loop — plus a coarse-then-fine offset search took it to ~4 s per 50 s window.
+
+**The squelch did nothing when there was no signal.** It was computed as a
+fraction of the window's own 90th-percentile level, which in a signal-free
+window is simply the noise. So the framer decoded the silence between
+transmissions and produced pages of confident nonsense at a plausible-looking
+"17 dB". Two gates fixed it: require `find_rails` to actually find a rail
+before emitting anything, and require each line to either verify by checksum or
+contain a recognisable token (`KD9PRC`, `SEQ`, …). The noise reference for SNR
+also moved from the 10th percentile to the median, because |soft| in noise has
+a long tail that was flattering everything.
+
+Neighbouring overlapping windows still see clipped copies of a frame; those are
+dropped by a minimum-length rule unless their checksum verifies.
+
 ## Spectral purity — read this before connecting an antenna
 
 A 1-bit DDS has no reconstruction filter, so the images at `FBIT ± f` are not

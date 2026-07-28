@@ -14,6 +14,7 @@ divide evenly, because every character re-establishes its own timing.
 """
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -104,7 +105,7 @@ def movavg(x, n):
     return (c[n:] - c[:-n]) / n
 
 
-def find_rails(x, fs, expect_shift, search=800.0):
+def find_rails(x, fs, expect_shift, search=800.0, quiet=False):
     """Locate the two rails; return (lower_hz, upper_hz) baseband offsets.
 
     Averages short periodograms rather than taking one long FFT.  A 20 s
@@ -143,11 +144,13 @@ def find_rails(x, fs, expect_shift, search=800.0):
 
     strong = 10 * np.log10(spec[k] / nf)
     partner = 10 * np.log10(max(up, dn) / nf)
-    print(f"  strongest rail {strong:.1f} dB over noise, "
-          f"partner at {'+' if up >= dn else '-'}{expect_shift:.1f} Hz "
-          f"is {partner:.1f} dB")
+    if not quiet:
+        print(f"  strongest rail {strong:.1f} dB over noise, "
+              f"partner at {'+' if up >= dn else '-'}{expect_shift:.1f} Hz "
+              f"is {partner:.1f} dB")
     if strong < 8.0:
-        print("  (rejected auto-detect: no rail clearly above noise)")
+        if not quiet:
+            print("  (rejected auto-detect: no rail clearly above noise)")
         return None
     return lo, hi
 
@@ -162,81 +165,82 @@ def demod(x, fs, f_space, f_mark, baud):
     return m - s, nb
 
 
-def decode_stream(soft, nb, fs, offset=0.0, squelch=0.0):
-    """Asynchronous ITA2 framing.  Returns (text, (good, bad), eye).
+def decode_stream(soft, nb, offset=0.0, squelch=0.0):
+    """Asynchronous ITA2 framing.
+
+    Returns (chars, (good, bad), eye) where chars is a list of
+    (soft_index, char, confidence).  Keeping the index lets callers turn
+    characters back into *timestamped* lines, which is what the continuous
+    logger needs.
 
     `offset` shifts every sampling instant by that fraction of a bit relative
     to the detected start edge.  `eye` is the mean |soft| at the data-bit
-    sampling instants -- a timing-quality metric that does not depend on the
-    decode being correct, so it can be maximised to find the right instant.
+    instants -- a timing metric that does not depend on the decode being
+    correct, so maximising it is not circular.
+
+    Coordinates are soft-array indices throughout.  soft[i] is the matched
+    filter centred at (i + nb/2)/fs, but every sampling instant here is
+    measured *relative to a detected edge*, so the nb/2 cancels and
+    (1.5 + k) bits past the edge index is exactly bit k's centre.
     """
-    # soft index i is centred at time (i + nb/2)/fs; shift so that index maps
-    # to the *start* of its window and sampling maths stays readable.
-    half = nb // 2
+    n = len(soft)
+    if n < 8 * nb:
+        return [], (0, 0), 0.0
 
-    def at(sample):  # value of the soft decision at absolute sample position
-        i = int(round(sample - half))
-        if i < 0 or i >= len(soft):
-            return None
-        return soft[i]
+    # Vectorised edge detection: every mark->space crossing at once.
+    edges = np.flatnonzero((soft[:-1] > 0) & (soft[1:] <= 0)) + 1
+    if edges.size == 0:
+        return [], (0, 0), 0.0
 
-    text = []
+    # Evaluate every candidate frame at once too.  Hunting edges and sampling
+    # bits one at a time in Python ran slower than real time on the Pi, which
+    # makes continuous logging impossible; the offset x polarity search calls
+    # this dozens of times per window.  Only "skip past the character we just
+    # accepted" is inherently sequential, and that loop then touches nothing
+    # but precomputed arrays.
+    i_start = np.rint(edges + (0.5 + offset) * nb).astype(np.int64)
+    i_data = np.rint(edges[:, None] +
+                     (1.5 + np.arange(5) + offset) * nb).astype(np.int64)
+    i_stop = np.rint(edges + (6.75 + offset) * nb).astype(np.int64)
+
+    fits = (i_start >= 0) & (i_stop < n)
+    if not fits.any():
+        return [], (0, 0), 0.0
+    # Clip so the gathers are in range; `fits` masks the results afterwards.
+    i_start = np.clip(i_start, 0, n - 1)
+    i_stop = np.clip(i_stop, 0, n - 1)
+    i_data = np.clip(i_data, 0, n - 1)
+
+    v_data = soft[i_data]
+    mags = np.abs(v_data)
+    conf = mags.mean(axis=1)
+    codes = ((v_data > 0) * (1 << np.arange(5))).sum(axis=1)  # LSB sent first
+
+    # Squelch: the beacon sends for ~17 s in every 180, so most of a capture is
+    # silence -- and a framing decoder run over noise does not produce silence,
+    # it produces confident nonsense that passes the stop-bit check often
+    # enough to look like a decode.
+    candidate = fits & (soft[i_start] <= 0) & (conf >= squelch)
+    stop_ok = soft[i_stop] > 0
+
+    chars = []
     figs = False
-    pos = 0
     good = bad = 0
     eye_sum, eye_n = 0.0, 0
-    limit = len(soft) + half
+    next_ok = -1.0
 
-    while pos < limit - int(7.5 * nb):
-        # hunt for a mark -> space transition = leading edge of a start bit
-        edge = None
-        p = int(max(pos, half + 1))
-        while p < limit - int(7.5 * nb):
-            a, b = at(p - 1), at(p)
-            if a is not None and b is not None and a > 0 >= b:
-                edge = p
-                break
-            p += 1
-        if edge is None:
-            break
-
-        # start bit centre must still be space
-        if (at(edge + (0.5 + offset) * nb) or 0) > 0:
-            pos = edge + 1
+    for a in np.flatnonzero(candidate):
+        e = edges[a]
+        if e < next_ok:
             continue
-
-        bits, mags = [], []
-        for k in range(5):
-            v = at(edge + (1.5 + k + offset) * nb)
-            if v is None:
-                bits = None
-                break
-            bits.append(1 if v > 0 else 0)
-            mags.append(abs(v))
-        if bits is None:
-            break
-
-        # Squelch: the telemetry beacon transmits for ~17 s every 3 minutes, so
-        # most of a capture is silence.  Without this the framer happily finds
-        # "characters" in noise -- they even pass the stop-bit check often
-        # enough to look like a decode, which makes the clean-frame percentage
-        # meaningless.  Only count frames whose tones actually stand up.
-        conf = sum(mags) / len(mags)
-        if conf < squelch:
-            pos = edge + 1
-            continue
-        eye_sum += sum(mags)
-        eye_n += len(mags)
-
-        # stop element is 1.5 bits of mark; sample its middle
-        stop = at(edge + (6.75 + offset) * nb)
-        if stop is None or stop <= 0:
+        if not stop_ok[a]:
             bad += 1
-            pos = edge + 1  # bad frame, resync from just after this edge
             continue
         good += 1
+        eye_sum += float(mags[a].sum())
+        eye_n += 5
 
-        code = sum(b << i for i, b in enumerate(bits))  # LSB sent first
+        code = int(codes[a])
         if code == FIGS:
             figs = True
         elif code == LTRS:
@@ -244,15 +248,83 @@ def decode_stream(soft, nb, fs, offset=0.0, squelch=0.0):
         else:
             ch = (FIGURES if figs else LETTERS)[code]
             # An undefined code means a corrupted character.  Show it rather
-            # than dropping it: the beacon never sends one, and a single bit
-            # error turns SPACE (00100) or E (00001) into code 0, which would
-            # otherwise silently *shorten* the text -- "DE KD9PRC TEST" reads
-            # as "DEKD9PRC TEST" and looks like a clean decode.
-            text.append(ch if ch and ch != "\x00" else "_")
+            # than dropping it: a single bit error turns SPACE (00100) or
+            # E (00001) into code 0, which would silently shorten the text.
+            chars.append((int(e), ch if ch and ch != "\x00" else "_",
+                          float(conf[a])))
+        next_ok = e + 7.0 * nb  # just before the next start edge
 
-        pos = edge + int(7.0 * nb)  # just before the next start edge
+    return chars, (good, bad), eye_sum / max(1, eye_n)
 
-    return "".join(text), (good, bad), eye_sum / max(1, eye_n)
+
+def group_lines(chars, nb, fs, t0=0.0):
+    """Turn character records into (time_s, text, mean_confidence) lines."""
+    out = []
+    cur, confs, start = [], [], None
+    for idx, ch, conf in chars:
+        if ch in ("\r", "\n"):
+            if cur:
+                out.append((start, "".join(cur).strip(),
+                            sum(confs) / len(confs)))
+            cur, confs, start = [], [], None
+            continue
+        if start is None:
+            start = t0 + (idx + nb / 2) / fs
+        cur.append(ch)
+        confs.append(conf)
+    if cur:
+        out.append((start, "".join(cur).strip(), sum(confs) / len(confs)))
+    return out
+
+
+def decode_capture(x, fs, center, shift, baud, squelch_frac=0.25, t0=0.0,
+                   offsets=None, quiet=True):
+    """Full decode of one block.  Returns a dict the logger can log directly."""
+    rails = find_rails(x, fs, shift, quiet=quiet)
+    if rails is None:
+        f_lo, f_hi = -shift / 2.0, shift / 2.0
+        rails_found = False
+    else:
+        f_lo, f_hi = rails
+        rails_found = True
+
+    best = None
+    for name, (fsp, fmk) in (("normal", (f_lo, f_hi)),
+                             ("inverted", (f_hi, f_lo))):
+        soft, nb = demod(x, fs, fsp, fmk, baud)
+        mag = np.abs(soft)
+        # Noise reference: the median of |soft| over the window.  The 10th
+        # percentile flattered everything -- |soft| in noise has a long tail, so
+        # even noise-only frames scored ~17 dB against it, which made the number
+        # useless for comparing antennas.  The median is a stable floor.
+        noise = float(np.median(mag)) or 1e-12
+        squelch = squelch_frac * float(np.percentile(mag, 90))
+        # Coarse then fine, rather than one dense sweep: the eye-opening curve
+        # has a single broad maximum, so 7+7 passes find the same instant as 31
+        # and leave the continuous logger enough headroom to keep up.
+        if offsets is None:
+            coarse = np.arange(-0.30, 0.301, 0.10)
+            b_off, b_eye = 0.0, -1.0
+            for off in coarse:
+                _, _, eye = decode_stream(soft, nb, off, squelch)
+                if eye > b_eye:
+                    b_eye, b_off = eye, off
+            scan = np.arange(b_off - 0.06, b_off + 0.061, 0.02)
+        else:
+            scan = offsets
+
+        for off in scan:
+            chars, (good, bad), eye = decode_stream(soft, nb, off, squelch)
+            if best is None or eye > best["eye"]:
+                best = {"eye": eye, "polarity": name, "offset": float(off),
+                        "chars": chars, "good": good, "bad": bad, "nb": nb,
+                        "noise": noise}
+    best["lines"] = group_lines(best["chars"], best["nb"], fs, t0)
+    best["rails_found"] = rails_found
+    best["f_mark"] = center + (f_hi if best["polarity"] == "normal" else f_lo)
+    best["f_space"] = center + (f_lo if best["polarity"] == "normal" else f_hi)
+    best["shift_hz"] = abs(f_hi - f_lo)
+    return best
 
 
 def main():
@@ -296,45 +368,27 @@ def main():
     print(f"{len(x)} samples at {fs:.1f} Hz "
           f"({len(x)/fs:.1f} s), centred on {args.center:.0f} Hz")
 
-    rails = find_rails(x, fs, args.shift)
-    if rails:
-        f_space, f_mark = rails
-        print(f"rails found at {args.center+f_space:.2f} / "
-              f"{args.center+f_mark:.2f} Hz  -> shift {f_mark-f_space:.2f} Hz")
+    nb_f = fs / args.baud
+    print(f"{nb_f:.2f} samples per bit at {args.baud} baud")
+
+    r = decode_capture(x, fs, args.center, args.shift, args.baud,
+                       squelch_frac=args.squelch, quiet=False)
+    if r["rails_found"]:
+        print(f"rails at {min(r['f_mark'], r['f_space']):.2f} / "
+              f"{max(r['f_mark'], r['f_space']):.2f} Hz "
+              f"-> shift {r['shift_hz']:.2f} Hz")
     else:
-        f_space, f_mark = -args.shift / 2, args.shift / 2
         print("rails not found in spectrum; assuming nominal placement")
 
-    nb_f = fs / args.baud
-    print(f"{nb_f:.2f} samples per bit at {args.baud} baud\n")
+    tot = r["good"] + r["bad"]
+    print(f"\npolarity: {r['polarity']}   sampling offset: {r['offset']:+.2f} "
+          f"bit   frames: {r['good']} good / {r['bad']} bad "
+          f"({100*r['good']/max(1,tot):.1f}% clean)")
 
-    # Scan the sampling instant as well as the polarity.  Picking the offset by
-    # maximum eye opening is independent of whether the decode is right, so it
-    # cannot talk itself into a wrong answer.
-    offsets = np.arange(-0.30, 0.301, 0.02)
-    best = None
-    for name, (fs_, fm_) in (("normal", (f_space, f_mark)),
-                             ("inverted", (f_mark, f_space))):
-        soft, nb = demod(x, fs, fs_, fm_, args.baud)
-        # Threshold from the loud end of the distribution, so it scales with
-        # signal level instead of being an absolute number to tune.
-        squelch = args.squelch * float(np.percentile(np.abs(soft), 90))
-        rows = []
-        for off in offsets:
-            text, (good, bad), eye = decode_stream(soft, nb, fs, off, squelch)
-            rows.append((eye, off, text, good, bad))
-        eye, off, text, good, bad = max(rows, key=lambda r: r[0])
-        print(f"  polarity {name:8s}: best eye {eye:.1f} at offset "
-              f"{off:+.2f} bit -> {good:3d} good, {bad:3d} bad")
-        if best is None or eye > best[0]:
-            best = (eye, name, text, good, bad, off)
-
-    _, name, text, good, bad, off = best
-    print(f"\npolarity: {name}   sampling offset: {off:+.2f} bit   "
-          f"frames: {good} good / {bad} bad "
-          f"({100*good/max(1,good+bad):.1f}% clean)")
     print("\n--- decoded ---")
-    print(text.replace("\r\n", "\n").replace("\r", "\n"))
+    for t, text, conf in r["lines"]:
+        snr = 20 * math.log10(max(conf, 1e-12) / r["noise"])
+        print(f"[{t:7.2f}s {snr:5.1f} dB] {text}")
     print("--- end ---")
 
     if tmp:
