@@ -594,6 +594,50 @@ checksum would be *correct* — it protects the link, not the sensor. So the
 firmware now treats an exact 0x0550 as suspect, retries once, and reports
 `T ERR` rather than inventing a reading.
 
+### The serial monitor was breaking the sensor (GPIO0 + DTR)
+
+The best gotcha in the project. Six different conversion strategies — strong
+pull-up vs resistor-only, `delay()` vs a non-yielding busy wait, 12-bit vs
+9-bit — all failed *identically* with raw 0x0550. Identical failure across
+strategies is itself the clue: it rules out timing, drive strength and
+conversion time in one shot, because those are exactly what differed.
+
+Two further facts pointed at the real cause:
+
+- A config write of 0x1F read back as 0x7F. A scratchpad write is SRAM-only and
+  needs almost no power, so failing *that* means nothing was being retained.
+- The ROM search succeeded on one boot and failed on the next, same firmware.
+
+That is a part which is brown-out resetting continuously: every read finds it
+freshly powered-on, which is why the scratchpad was byte-identical every time.
+
+The cause is the pin. **D3 is GPIO0, and GPIO0 carries the auto-reset
+transistor driven by the USB-serial DTR line.** Opening the port with
+`stty`+`cat` asserts DTR for the whole session and leaks current away from a
+parasitically-powered device that survives on microamps. Reading with DTR and
+RTS deasserted (`tools/serial_read.py`, which pulses RTS for reset and then
+leaves both idle) changes the picture immediately:
+
+    config write 0x1F     ignored -> sticks (reads back 1F)
+    COUNT REMAIN byte     0C (reset) -> 01  (a conversion actually ran)
+    temperature           0550 (never converted) -> 07FF
+
+This is also why it worked under ESPHome: that runs over WiFi with nothing
+attached to the serial port. The difference was never the 1-Wire code.
+
+**Consequence for this project: reading telemetry over serial and running a
+parasitic sensor on GPIO0 are mutually exclusive.** Use `serial_read.py`, or
+better, move the sensor off GPIO0 — `DS18B20_PIN` is a build flag and D2/GPIO4
+has neither the boot-strap role nor the auto-reset transistor.
+
+### Still under-powered: readings rail at +127.94 C
+
+With DTR idle the conversion runs but returns 0x07FF — the maximum the
+temperature register can represent, and 0x07F8 at 9-bit (the same value with
+the resolution bits masked). An ADC that rails is one whose supply sags during
+the measurement, so the parasitic supply is still marginal, just no longer
+hopeless.
+
 Fixes, best first:
 
 1. **Give it external power** — VDD (pin 3) to 3V3 instead of GND. One wire,

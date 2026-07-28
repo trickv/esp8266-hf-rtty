@@ -311,6 +311,87 @@ static void ds18b20_diagnose() {
 
 static uint8_t g_ds_raw[9];  // last scratchpad, for the serial log
 
+// Busy-wait that never yields to the SDK.  delay() hands control back to the
+// scheduler, which is precisely the window in which a parasitically-powered
+// part is running off stored charge -- worth being able to rule in or out.
+static void busy_wait_ms(uint32_t ms) {
+  uint32_t t0 = micros();
+  while (micros() - t0 < ms * 1000UL) ESP.wdtFeed();
+}
+
+// One CONVERT T + READ SCRATCHPAD with the knobs exposed.
+static bool ds18b20_try(bool strong, uint32_t wait_ms, bool busy,
+                        int16_t *raw_out, uint8_t *sp) {
+  if (!g_ds.reset()) return false;
+  g_ds.skip();
+  g_ds.write(0x44, strong ? 1 : 0);  // CONVERT T
+  if (busy)
+    busy_wait_ms(wait_ms);
+  else
+    delay(wait_ms);
+  if (!g_ds.reset()) return false;
+  g_ds.skip();
+  g_ds.write(0xBE);  // READ SCRATCHPAD
+  for (int i = 0; i < 9; i++) sp[i] = g_ds.read();
+  if (OneWire::crc8(sp, 8) != sp[8]) return false;
+  *raw_out = (int16_t)(((uint16_t)sp[1] << 8) | sp[0]);
+  return true;
+}
+
+// Resolution lives in the config byte; it takes effect immediately, no need to
+// COPY SCRATCHPAD into EEPROM.  0x7F = 12-bit/750 ms, 0x1F = 9-bit/94 ms.
+static void ds18b20_set_config(uint8_t cfg) {
+  if (!g_ds.reset()) return;
+  g_ds.skip();
+  g_ds.write(0x4E);  // WRITE SCRATCHPAD
+  g_ds.write(0x4B);  // TH (factory default)
+  g_ds.write(0x46);  // TL (factory default)
+  g_ds.write(cfg);
+}
+
+// ESPHome drives this same sensor fine on this same board, so if our
+// conversions fail the fault is in how we ask, not in the wiring.  Rather than
+// guess which difference matters, try them all once at boot and print what
+// each one returns.  0x0550 means the conversion never ran.
+static void ds18b20_strategy_test() {
+  struct Strategy {
+    const char *name;
+    bool strong;
+    uint32_t wait_ms;
+    bool busy;
+    uint8_t cfg;
+  };
+  static const Strategy kStrats[] = {
+      {"strong pullup + delay()   ", true, 800, false, 0x7F},
+      {"resistor only + delay()   ", false, 800, false, 0x7F},  // ESPHome-like
+      {"strong pullup + busy wait ", true, 800, true, 0x7F},
+      {"resistor only + busy wait ", false, 800, true, 0x7F},
+      {"9-bit, strong + delay()   ", true, 200, false, 0x1F},
+      {"9-bit, resistor + delay() ", false, 200, false, 0x1F},
+  };
+  Serial.printf("DS18B20 conversion strategy test:\n");
+  uint8_t cur_cfg = 0xFF;
+  for (const Strategy &s : kStrats) {
+    if (s.cfg != cur_cfg) {
+      ds18b20_set_config(s.cfg);
+      cur_cfg = s.cfg;
+    }
+    int16_t raw = 0;
+    uint8_t sp[9];
+    bool ok = ds18b20_try(s.strong, s.wait_ms, s.busy, &raw, sp);
+    Serial.printf("  %s ", s.name);
+    if (!ok) {
+      Serial.printf("FAILED (no presence or bad CRC)\n");
+      continue;
+    }
+    Serial.printf("raw=%04X %6.2f C  %s  sp:", (uint16_t)raw, raw / 16.0,
+                  raw == 0x0550 ? "<- reset value, no conversion" : "OK");
+    for (int i = 0; i < 9; i++) Serial.printf(" %02X", sp[i]);
+    Serial.printf("\n");
+  }
+  ds18b20_set_config(0x7F);  // leave it back at 12-bit
+}
+
 // One conversion plus scratchpad read.  False on no-presence or bad CRC.
 static bool ds18b20_convert(int16_t *raw_out) {
   g_ds_power = -1;                  // forget last time's answer
@@ -771,6 +852,7 @@ void setup() {
   Serial.printf("idle between frames: I2S stopped, GPIO3 parked as input\n");
   pinMode(3, INPUT);
   ds18b20_diagnose();
+  ds18b20_strategy_test();
   g_next_tx = millis();  // first frame immediately
 #else
   i2s_dds_start();
