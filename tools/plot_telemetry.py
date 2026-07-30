@@ -340,6 +340,27 @@ function plot(host, all, opts) {
     tip.style.opacity = 0; cx.setAttribute('opacity', 0); });
 }
 
+// Count up from the age the *server* measured, using elapsed time since page
+// load rather than the client's wall clock -- a phone with a skewed clock would
+// otherwise show a nonsense age, and this number is the one you look at to
+// decide whether the link is alive.
+const AGE0 = __AGE0__, STALE = __STALE__;
+(function () {
+  const el = document.getElementById('tlm-age');
+  if (!el || AGE0 === null) return;
+  const t0 = performance.now();
+  const fmt = s => s < 90 ? `${Math.floor(s)} s`
+    : s < 5400 ? `${(s / 60).toFixed(1)} min`
+    : `${(s / 3600).toFixed(1)} h`;
+  const tick = () => {
+    const a = AGE0 + (performance.now() - t0) / 1000;
+    el.textContent = fmt(a) + ' ago';
+    el.style.color = a > STALE ? 'var(--bad)' : '';
+  };
+  tick();
+  setInterval(tick, 1000);
+})();
+
 plot(document.getElementById('tlm-p1'),
      TLM.map(d => ({t: d.t, v: d.temp, ok: d.ok, seq: d.seq})),
      {stroke: 'var(--ok)', unit: ' \\u00b0C', dp: 1, minSpan: 1.0,
@@ -398,8 +419,32 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
         return (f'<div class="tlm-tile"><div class="k">{k}</div>'
                 f'<div class="v">{v}</div><div class="n">{note}</div></div>')
 
+    # Age of the newest frame, plus what "quiet" normally looks like.  A fixed
+    # staleness threshold would be wrong -- the beacon has run at 3 min and at
+    # 30 s intervals -- so derive it from the observed gap between transmissions.
+    if n:
+        age0 = max(0.0, time.time() - rows[-1][0])
+        first_seen = {}
+        for r in rows:
+            if r[4] is not None:
+                first_seen.setdefault(r[4], r[0])
+        tss = sorted(first_seen.values())
+        # Only the recent gaps: the log spans a 3-minute era and a 30 s era, so
+        # a median over all history describes neither and the staleness
+        # threshold ends up minutes too lenient.
+        recent = [b - a for a, b in zip(tss, tss[1:]) if 0 < b - a < 3600][-20:]
+        recent.sort()
+        typical = recent[len(recent) // 2] if recent else 60.0
+        stale = max(90.0, typical * 3)
+    else:
+        age0, typical, stale = None, 60.0, 90.0
+
     latest = f"{temps_ok[-1]:.1f} &deg;C" if temps_ok else "&mdash;"
     tiles = "".join([
+        tile("Last frame received",
+             '<span id="tlm-age">&mdash;</span>' if n else "never",
+             (f"beacon sends about every {typical:.0f} s" if n
+              else "nothing logged yet")),
         tile("Latest verified", latest,
              "most recent frame that passed its checksum"),
         tile("Frames logged", str(n),
@@ -453,6 +498,8 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
 
     html = (PAGE
             .replace("__DATA__", json.dumps(data))
+            .replace("__AGE0__", "null" if age0 is None else f"{age0:.1f}")
+            .replace("__STALE__", f"{stale:.0f}")
             .replace("__CALL__", call)
             .replace("__MARK__", mark)
             .replace("__SHIFT__", shift)
