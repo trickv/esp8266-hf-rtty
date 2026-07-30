@@ -352,25 +352,15 @@ plot(document.getElementById('tlm-p2'),
 """
 
 
-def main():
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default=os.path.join(here, "data", "rx.db"))
-    ap.add_argument("--since", type=float, default=0,
-                    help="minutes of history (0 = everything)")
-    ap.add_argument("--call", default="KD9PRC")
-    ap.add_argument("-o", "--out", default="-")
-    ap.add_argument("--max-points", type=int, default=1200,
-                    help="thin the plotted series to at most this many points")
-    ap.add_argument("--standalone", action="store_true",
-                    help="wrap in a full HTML document")
-    args = ap.parse_args()
-
-    db = sqlite3.connect(args.db)
+def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
+                standalone=False, refresh=0):
+    """Build the dashboard.  Split out of main() so the server can call it
+    directly rather than shelling out to this script per request."""
+    db = sqlite3.connect(db_path)
     where, params = "", []
-    if args.since:
+    if since:
         where = "WHERE ts_unix >= ?"
-        params = [time.time() - args.since * 60]
+        params = [time.time() - since * 60]
     rows = db.execute(
         f"SELECT ts_unix, temp_c, snr_db, checksum_ok, seq, text, f_mark_hz, "
         f"shift_hz FROM frames {where} ORDER BY ts_unix", params).fetchall()
@@ -382,8 +372,8 @@ def main():
     # summary below are computed from the full set, so only the plot thins.
     plot_rows = rows
     step = 1
-    if len(rows) > args.max_points:
-        step = math.ceil(len(rows) / args.max_points)
+    if len(rows) > max_points:
+        step = math.ceil(len(rows) / max_points)
         plot_rows = rows[::step]
         if plot_rows[-1] is not rows[-1]:
             plot_rows.append(rows[-1])
@@ -457,13 +447,13 @@ def main():
             f"<td>{r[5].replace('&', '&amp;').replace('<', '&lt;')}</td></tr>")
 
     foot = (f"Generated {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())} "
-            f"from {os.path.basename(args.db)}. SNR is the soft-decision "
+            f"from {os.path.basename(db_path)}. SNR is the soft-decision "
             f"amplitude at the bit sampling instants relative to the median of "
             f"the window — comparable between runs, not an absolute figure.")
 
     html = (PAGE
             .replace("__DATA__", json.dumps(data))
-            .replace("__CALL__", args.call)
+            .replace("__CALL__", call)
             .replace("__MARK__", mark)
             .replace("__SHIFT__", shift)
             .replace("__SPAN__", span)
@@ -477,12 +467,41 @@ def main():
                      '<tr><td colspan="6">No frames logged yet.</td></tr>')
             .replace("__FOOT__", foot))
 
-    if args.standalone:
+    if refresh:
+        # Self-refresh rather than a <meta refresh>: a meta refresh cannot be
+        # cancelled and would yank the page out from under anyone reading the
+        # table.  Injected before the wrap so it lands inside <body>.
+        html += (f"\n<script>setTimeout(() => location.reload(), "
+                 f"{int(refresh) * 1000});</script>")
+
+    if standalone:
         html = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,'
                 'initial-scale=1"><title>KD9PRC telemetry</title></head>'
                 f'<body style="margin:0">{html}</body></html>')
 
+    return html
+
+
+def main():
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", default=os.path.join(here, "data", "rx.db"))
+    ap.add_argument("--since", type=float, default=0,
+                    help="minutes of history (0 = everything)")
+    ap.add_argument("--call", default="KD9PRC")
+    ap.add_argument("-o", "--out", default="-")
+    ap.add_argument("--max-points", type=int, default=1200,
+                    help="thin the plotted series to at most this many points")
+    ap.add_argument("--standalone", action="store_true",
+                    help="wrap in a full HTML document")
+    ap.add_argument("--refresh", type=int, default=0,
+                    help="seconds between self-reloads (0 = off)")
+    args = ap.parse_args()
+
+    html = render_html(args.db, args.since, args.call, args.max_points,
+                       args.standalone, args.refresh)
+    n = html.count("<tr><td>")
     if args.out == "-":
         print(html)
     else:

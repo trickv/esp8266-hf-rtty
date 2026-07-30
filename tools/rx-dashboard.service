@@ -1,0 +1,26 @@
+# Live telemetry dashboard, served from vs1 on port 8080.
+#
+# Install:
+#   sudo cp tools/rx-dashboard.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rx-dashboard
+#
+# Then browse to http://vs1.local:8080/ from anything on the LAN.
+#   systemctl status rx-dashboard
+#   journalctl -u rx-dashboard -f
+
+[Unit]
+Description=KD9PRC telemetry dashboard (HTTP)
+After=network.target
+
+[Service]
+Type=simple
+User=trick
+WorkingDirectory=/home/trick/esp8266-hf-rtty
+ExecStart=/usr/bin/python3 /home/trick/esp8266-hf-rtty/tools/dashboard_server.py --port 8080 --refresh 30
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target
