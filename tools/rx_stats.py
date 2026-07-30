@@ -55,6 +55,25 @@ def main():
         avg = f"{row[1]:.1f} dB" if row[1] is not None else "n/a"
         print(f"windows processed: {row[0]} (mean rail SNR {avg})")
 
+    # Recovery per *transmission* is the number that matters for range work.
+    # Frame counts are inflated ~3x by window-overlap copies and by the
+    # leading-junk-character artifact, so a frame ratio understates the link
+    # badly.  What you want is: of the transmissions that reached us at all,
+    # how many yielded at least one frame we can trust?
+    rows = db.execute(
+        "SELECT seq, MAX(checksum_ok = 1), MAX(snr_db) FROM frames "
+        "WHERE ts_unix >= ? AND seq IS NOT NULL GROUP BY seq", (t_from,)
+    ).fetchall()
+    if rows:
+        got = sum(1 for _, ok, _ in rows if ok)
+        print(f"transmissions seen: {len(rows)}, of which {got} gave a verified "
+              f"frame ({100*got/len(rows):.0f}%)")
+        missed = [s for s, ok, _ in rows if not ok]
+        if missed:
+            print(f"  no verified copy for seq: "
+                  f"{', '.join(f'{s:04d}' for s in missed[:12])}"
+                  f"{' ...' if len(missed) > 12 else ''}")
+
     b = args.bucket * 60
     print(f"\n{'bucket (local)':>20} {'frames':>7} {'ok':>4} {'bad':>4} "
           f"{'mean SNR':>9}")

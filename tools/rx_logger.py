@@ -21,6 +21,7 @@ import csv
 import math
 import os
 import re
+import select
 import signal
 import sqlite3
 import subprocess
@@ -152,6 +153,9 @@ def main():
                          "still see clipped copies -- those are dropped by the "
                          "length rule, and checksum_ok is the column to trust")
     ap.add_argument("--squelch", type=float, default=0.25)
+    ap.add_argument("--read-timeout", type=float, default=15.0,
+                    help="exit non-zero if no IQ arrives for this long, so the "
+                         "supervisor can restart us against a fresh device")
     ap.add_argument("--match", default=DEFAULT_MATCH,
                     help="regex a line must contain to be logged, unless its "
                          "checksum already verifies")
@@ -196,10 +200,24 @@ def main():
 
     read_bytes = 1 << 16
     while True:
+        # Wait with a timeout rather than blocking in read().  Exiting on EOF is
+        # not enough: when the dongle is unplugged or re-enumerates mid-stream,
+        # rtl_sdr does not exit -- it blocks in poll() on a dead handle and we
+        # block in pipe_read behind it.  Both processes stay alive, so systemd
+        # sees a healthy service and never restarts, and the logger goes deaf
+        # silently.  A stalled stream has to be treated as a failure.
+        ready, _, _ = select.select([proc.stdout], [], [], args.read_timeout)
+        if not ready:
+            print(f"no IQ for {args.read_timeout:.0f}s -- stream stalled "
+                  f"(device unplugged or re-enumerated); exiting to be "
+                  f"restarted", file=sys.stderr, flush=True)
+            proc.kill()          # release the stale device handle
+            proc.wait(timeout=5)
+            return 1
         chunk = proc.stdout.read(read_bytes)
         if not chunk:
             print("rtl_sdr stream ended", file=sys.stderr, flush=True)
-            proc.terminate()
+            proc.kill()
             return 1  # non-zero: the supervisor restarts us
         buf += chunk
 

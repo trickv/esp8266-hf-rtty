@@ -17,6 +17,7 @@ into data.
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import time
@@ -205,8 +206,25 @@ function niceTicks(lo, hi, n) {
 }
 const hhmm = t => new Date(t * 1000).toISOString().slice(11, 19);
 
-function plot(host, pts, opts) {
+// Cap on rendered marks.  An overnight run is thousands of frames; drawing a
+// mark per frame is ~6000 SVG nodes per chart and the page stops responding.
+// The stat tiles and table still count the full set -- only the drawing thins.
+const MAX_MARKS = 1400;
+
+function decimate(pts, max) {
+  if (pts.length <= max) return {pts, step: 1};
+  const step = Math.ceil(pts.length / max);
+  const out = [];
+  for (let i = 0; i < pts.length; i += step) out.push(pts[i]);
+  // always keep the newest point so the series ends where the data does
+  if (out[out.length - 1] !== pts[pts.length - 1]) out.push(pts[pts.length - 1]);
+  return {pts: out, step};
+}
+
+function plot(host, all, opts) {
   const W = 900, H = 250, L = 54, R = 16, T = 14, B = 34;
+  const dec = decimate(all, MAX_MARKS);
+  const pts = dec.pts;
   const iw = W - L - R, ih = H - T - B;
   if (!pts.length) { host.innerHTML =
     '<p style="color:var(--muted);font-size:13px">No frames logged yet.</p>';
@@ -215,7 +233,12 @@ function plot(host, pts, opts) {
   const xs = pts.map(p => p.t);
   let x0 = Math.min(...xs), x1 = Math.max(...xs);
   if (x1 - x0 < 60) { const m = (x0 + x1) / 2; x0 = m - 30; x1 = m + 30; }
-  const vs = pts.map(p => p.v);
+  // Scale from checksum-verified points ONLY.  A corrupted frame can decode to
+  // a perfectly well-formed but absurd number (78.8 C has shown up), and if it
+  // is allowed to set the axis it squashes the entire real curve into a sliver.
+  // Unverified points are still drawn -- they just do not get a vote on scale.
+  const trusted = pts.filter(p => p.ok);
+  const vs = (trusted.length >= 2 ? trusted : pts).map(p => p.v);
   let y0 = Math.min(...vs), y1 = Math.max(...vs);
   // A flat series would otherwise collapse to a zero-height axis; open a
   // readable window around it instead of stretching noise to fill the panel.
@@ -254,7 +277,9 @@ function plot(host, pts, opts) {
       .join(' L ')}" fill="none" stroke="${opts.stroke}" stroke-width="2" `
        + `stroke-linejoin="round" stroke-linecap="round"/>`;
   }
+  let offscale = 0;
   for (const p of pts) {
+    if (p.v < y0 || p.v > y1) { offscale++; continue; }
     s += p.ok
       ? `<circle cx="${X(p.t).toFixed(1)}" cy="${Y(p.v).toFixed(1)}" r="4.5" `
         + `fill="${opts.stroke}" stroke="var(--surface)" stroke-width="2"/>`
@@ -266,6 +291,16 @@ function plot(host, pts, opts) {
   }
   s += `<line id="${host.id}-cx" y1="${T}" y2="${T + ih}" stroke="var(--axis)" `
      + `stroke-width="1" stroke-dasharray="3 3" opacity="0"/></svg>`;
+  if (offscale) {
+    s += `<text x="${W - R}" y="${H - 1}" font-size="10" text-anchor="end" `
+       + `fill="var(--bad)" font-family="var(--mono)">${offscale} corrupt `
+       + `reading${offscale > 1 ? 's' : ''} off scale</text>`;
+  }
+  if (dec.step > 1) {
+    s += `<text x="${L}" y="${H - 1}" font-size="10" fill="var(--muted)" `
+       + `font-family="var(--mono)">showing every ${dec.step}th of `
+       + `${all.length} frames</text>`;
+  }
   host.innerHTML = s + `<div class="tlm-tip" id="${host.id}-tip"></div>`;
 
   const svg = host.querySelector('svg');
@@ -274,9 +309,18 @@ function plot(host, pts, opts) {
   const move = ev => {
     const r = svg.getBoundingClientRect();
     const px = (ev.clientX - r.left) / r.width * W;
-    let best = null, bd = 1e9;
-    for (const p of pts) { const d = Math.abs(X(p.t) - px);
-      if (d < bd) { bd = d; best = p; } }
+    // Binary search: a linear scan here runs on every pointermove and makes
+    // the chart feel broken once the log is a few thousand frames long.
+    let lo = 0, hi = pts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (X(pts[mid].t) < px) lo = mid + 1; else hi = mid;
+    }
+    let best = pts[lo], bd = Math.abs(X(pts[lo].t) - px);
+    if (lo > 0) {
+      const d0 = Math.abs(X(pts[lo - 1].t) - px);
+      if (d0 < bd) { bd = d0; best = pts[lo - 1]; }
+    }
     if (!best || bd > 60) { tip.style.opacity = 0; cx.setAttribute('opacity', 0);
       return; }
     cx.setAttribute('x1', X(best.t)); cx.setAttribute('x2', X(best.t));
@@ -316,6 +360,8 @@ def main():
                     help="minutes of history (0 = everything)")
     ap.add_argument("--call", default="KD9PRC")
     ap.add_argument("-o", "--out", default="-")
+    ap.add_argument("--max-points", type=int, default=1200,
+                    help="thin the plotted series to at most this many points")
     ap.add_argument("--standalone", action="store_true",
                     help="wrap in a full HTML document")
     args = ap.parse_args()
@@ -330,8 +376,19 @@ def main():
         f"shift_hz FROM frames {where} ORDER BY ts_unix", params).fetchall()
     rows = [r for r in rows if r[1] is not None and r[2] is not None]
 
+    # Thin the series *before* it reaches the browser.  Shipping every frame
+    # and decimating in JS still costs the parse and the memory; an overnight
+    # run is thousands of points and the page stops responding.  Tiles and the
+    # summary below are computed from the full set, so only the plot thins.
+    plot_rows = rows
+    step = 1
+    if len(rows) > args.max_points:
+        step = math.ceil(len(rows) / args.max_points)
+        plot_rows = rows[::step]
+        if plot_rows[-1] is not rows[-1]:
+            plot_rows.append(rows[-1])
     data = [{"t": r[0], "temp": r[1], "snr": r[2], "ok": bool(r[3]),
-             "seq": r[4]} for r in rows]
+             "seq": r[4]} for r in plot_rows]
 
     n = len(rows)
     n_ok = sum(1 for r in rows if r[3] == 1)
@@ -368,6 +425,9 @@ def main():
 
     tcap = ("Each point is one received frame, timestamped when it was decoded."
             if n else "Nothing logged yet.")
+    if step > 1:
+        tcap += (f" Plotting every {step}th of {n} frames; the figures above "
+                 f"count all of them.")
 
     note = ""
     if len(temps_ok) > 1 and max(temps_ok) - min(temps_ok) < 0.15:
@@ -382,8 +442,10 @@ def main():
                 'beacon sends one every 3 minutes, so the trend fills in '
                 'slowly &mdash; drop the interval to 30 s for antenna work.</p>')
 
+    TABLE_MAX = 200
+    shown = rows[-TABLE_MAX:]
     body = []
-    for r in rows:
+    for r in shown:
         ok = r[3] == 1
         pill = (f'<span class="tlm-pill {"ok" if ok else "bad"}">'
                 f'{"OK" if ok else "FAIL"}</span>')
@@ -408,7 +470,9 @@ def main():
             .replace("__TILES__", tiles)
             .replace("__TCAP__", tcap)
             .replace("__NOTE__", note)
-            .replace("__N__", str(n))
+            .replace("__TBLCAP__",
+                     (f"Most recent {len(shown)} of {n} logged frames"
+                      if n > len(shown) else f"Every logged frame ({n})"))
             .replace("__ROWS__", "".join(body) or
                      '<tr><td colspan="6">No frames logged yet.</td></tr>')
             .replace("__FOOT__", foot))
