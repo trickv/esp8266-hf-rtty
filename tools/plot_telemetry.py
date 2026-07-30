@@ -416,6 +416,7 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
     n = len(rows)
     n_ok = sum(1 for r in rows if r[3] == 1)
     temps_ok = [r[1] for r in rows if r[3] == 1]
+    verified = [r for r in rows if r[3] == 1]
     snrs = [r[2] for r in rows]
     mark = f"{rows[-1][6]/1e6:.6f} MHz" if n and rows[-1][6] else "—"
     shift = f"{rows[-1][7]:.2f} Hz" if n and rows[-1][7] else "—"
@@ -463,8 +464,12 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
              "most recent frame that passed its checksum"),
         tile("Frames logged", str(n),
              f"{n_ok} verified, {n - n_ok} failed checksum"),
-        tile("Mean SNR", f"{sum(snrs)/len(snrs):.1f} dB" if snrs else "&mdash;",
-             f"peak {max(snrs):.1f} dB" if snrs else "no frames"),
+        tile("Latest SNR",
+             f"{verified[-1][2]:.1f} dB" if verified else "&mdash;",
+             (("last 10 verified &middot; <span style='font-family:var(--mono)'>"
+               + " ".join(f"{r[2]:.0f}" for r in verified[-10:])
+               + "</span> dB")
+              if verified else "no verified frames yet")),
         tile("Temperature range",
              ((f"{max(temps_ok) - min(temps_ok):.1f}&deg;C "
                f"<span style='font-size:15px;color:var(--ink-2)'>/ "
