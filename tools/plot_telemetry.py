@@ -149,7 +149,8 @@ table.tlm-data th { color: var(--muted); font-weight: 600; font-size: 11px;
 
   <div class="tlm-card">
     <h2>Temperature</h2>
-    <p class="cap">__TCAP__</p>
+    <p class="cap">Left axis &deg;C, right axis &deg;F &mdash; the same
+      measurement, relabelled. __TCAP__</p>
     <div class="tlm-plot" id="tlm-p1"></div>
     <div class="tlm-legend">
       <span><i class="tlm-sw" style="background:var(--ok)"></i>
@@ -174,8 +175,8 @@ table.tlm-data th { color: var(--muted); font-weight: 600; font-size: 11px;
     <summary>Every logged frame (__N__)</summary>
     <div class="tlm-scroll">
       <table class="tlm-data">
-        <thead><tr><th>Received (UTC)</th><th>Seq</th><th>Temp</th>
-          <th>SNR</th><th>Checksum</th><th>Sentence</th></tr></thead>
+        <thead><tr><th>Received (UTC)</th><th>Seq</th><th>&deg;C</th>
+          <th>&deg;F</th><th>SNR</th><th>Checksum</th><th>Sentence</th></tr></thead>
         <tbody>__ROWS__</tbody>
       </table>
     </div>
@@ -222,7 +223,9 @@ function decimate(pts, max) {
 }
 
 function plot(host, all, opts) {
-  const W = 900, H = 250, L = 54, R = 16, T = 14, B = 34;
+  // Room on the right for the second unit's tick labels when there is one.
+  const W = 900, H = 250, L = 54, T = 14, B = 34;
+  const R = opts.conv ? 54 : 16;
   const dec = decimate(all, MAX_MARKS);
   const pts = dec.pts;
   const iw = W - L - R, ih = H - T - B;
@@ -261,6 +264,12 @@ function plot(host, all, opts) {
        + `<text x="${L - 10}" y="${(Y(v) + 4).toFixed(1)}" text-anchor="end" `
        + `font-size="11" fill="var(--muted)" font-family="var(--mono)">`
        + `${v.toFixed(yt.dp)}</text>`;
+    // Same measure, relabelled -- not a second series sharing an axis.
+    if (opts.conv) {
+      s += `<text x="${W - R + 10}" y="${(Y(v) + 4).toFixed(1)}" `
+         + `font-size="11" fill="var(--muted)" font-family="var(--mono)">`
+         + `${opts.conv(v).toFixed(yt.dp)}</text>`;
+    }
   }
   s += `<line x1="${L}" y1="${T + ih}" x2="${W - R}" y2="${T + ih}" `
      + `stroke="var(--axis)" stroke-width="1"/>`;
@@ -325,7 +334,9 @@ function plot(host, all, opts) {
       return; }
     cx.setAttribute('x1', X(best.t)); cx.setAttribute('x2', X(best.t));
     cx.setAttribute('opacity', 1);
-    tip.innerHTML = `<b>${best.v.toFixed(opts.dp)}${opts.unit}</b><br>`
+    tip.innerHTML = `<b>${best.v.toFixed(opts.dp)}${opts.unit}`
+      + (opts.conv ? ` / ${opts.conv(best.v).toFixed(1)}${opts.unit2}` : '')
+      + `</b><br>`
       + `<span class="f">${hhmm(best.t)} UTC${best.seq != null
         ? ' · seq ' + String(best.seq).padStart(4, '0') : ''}</span>`
       + (best.ok ? '' : '<br><span class="f">checksum failed</span>');
@@ -363,8 +374,9 @@ const AGE0 = __AGE0__, STALE = __STALE__;
 
 plot(document.getElementById('tlm-p1'),
      TLM.map(d => ({t: d.t, v: d.temp, ok: d.ok, seq: d.seq})),
-     {stroke: 'var(--ok)', unit: ' \\u00b0C', dp: 1, minSpan: 1.0,
-      aria: 'Temperature over time'});
+     {stroke: 'var(--ok)', unit: ' \\u00b0C', unit2: ' \\u00b0F',
+      conv: c => c * 9 / 5 + 32, dp: 1, minSpan: 1.0,
+      aria: 'Temperature over time in Celsius, with Fahrenheit on the right'});
 plot(document.getElementById('tlm-p2'),
      TLM.map(d => ({t: d.t, v: d.snr, ok: d.ok, seq: d.seq})),
      {stroke: 'var(--ok)', unit: ' dB', dp: 1, minSpan: 4.0,
@@ -439,7 +451,9 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
     else:
         age0, typical, stale = None, 60.0, 90.0
 
-    latest = f"{temps_ok[-1]:.1f} &deg;C" if temps_ok else "&mdash;"
+    latest = (f"{temps_ok[-1]:.1f}&deg;C <span style='font-size:15px;"
+              f"color:var(--ink-2)'>/ {c_to_f(temps_ok[-1]):.1f}&deg;F</span>"
+              if temps_ok else "&mdash;")
     tiles = "".join([
         tile("Last frame received",
              '<span id="tlm-age">&mdash;</span>' if n else "never",
@@ -452,10 +466,13 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
         tile("Mean SNR", f"{sum(snrs)/len(snrs):.1f} dB" if snrs else "&mdash;",
              f"peak {max(snrs):.1f} dB" if snrs else "no frames"),
         tile("Temperature range",
-             (f"{max(temps_ok) - min(temps_ok):.1f} &deg;C" if len(temps_ok) > 1
-              else "&mdash;"),
-             (f"{min(temps_ok):.1f} to {max(temps_ok):.1f} &deg;C"
-              if len(temps_ok) > 1 else "needs two verified frames")),
+             ((f"{max(temps_ok) - min(temps_ok):.1f}&deg;C "
+               f"<span style='font-size:15px;color:var(--ink-2)'>/ "
+               f"{dc_to_df(max(temps_ok) - min(temps_ok)):.1f}&deg;F</span>")
+              if len(temps_ok) > 1 else "&mdash;"),
+             (f"{min(temps_ok):.1f}&ndash;{max(temps_ok):.1f} &deg;C, "
+              f"{c_to_f(min(temps_ok)):.1f}&ndash;{c_to_f(max(temps_ok)):.1f} "
+              f"&deg;F" if len(temps_ok) > 1 else "needs two verified frames")),
     ])
 
     tcap = ("Each point is one received frame, timestamped when it was decoded."
@@ -468,7 +485,8 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
     if len(temps_ok) > 1 and max(temps_ok) - min(temps_ok) < 0.15:
         note = ('<p class="tlm-note"><b>The line is flat because the '
                 'temperature genuinely has not moved.</b> Every verified frame '
-                f'so far reads {temps_ok[0]:.1f} &deg;C, over {span}. The '
+                f'so far reads {temps_ok[0]:.1f} &deg;C '
+                f'({c_to_f(temps_ok[0]):.1f} &deg;F), over {span}. The '
                 'DS18B20 resolves 0.0625 &deg;C, so this is a real reading of a '
                 'still room rather than a stuck sensor &mdash; warm the sensor '
                 'with a finger and the next frame will show it.</p>')
@@ -488,6 +506,7 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
         body.append(
             f"<tr><td>{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(r[0]))}"
             f"</td><td>{seq}</td><td>{r[1]:.1f} &deg;C</td>"
+            f"<td>{c_to_f(r[1]):.1f} &deg;F</td>"
             f"<td>{r[2]:.1f} dB</td><td>{pill}</td>"
             f"<td>{r[5].replace('&', '&amp;').replace('<', '&lt;')}</td></tr>")
 
@@ -511,7 +530,7 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
                      (f"Most recent {len(shown)} of {n} logged frames"
                       if n > len(shown) else f"Every logged frame ({n})"))
             .replace("__ROWS__", "".join(body) or
-                     '<tr><td colspan="6">No frames logged yet.</td></tr>')
+                     '<tr><td colspan="7">No frames logged yet.</td></tr>')
             .replace("__FOOT__", foot))
 
     if refresh:
@@ -528,6 +547,17 @@ def render_html(db_path, since=0, call="KD9PRC", max_points=1200,
                 f'<body style="margin:0">{html}</body></html>')
 
     return html
+
+
+def c_to_f(c):
+    return c * 9.0 / 5.0 + 32.0
+
+
+def dc_to_df(d):
+    """Convert a temperature *difference*.  Scales by 9/5 with NO +32 offset --
+    adding the offset is the classic bug, and would report a 0.7 C spread as a
+    33.3 F one."""
+    return d * 9.0 / 5.0
 
 
 def main():
