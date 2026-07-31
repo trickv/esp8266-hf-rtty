@@ -3,21 +3,30 @@
 
 Runs rtl_sdr as a *stream* rather than repeated fixed-length captures: the
 beacon transmits for ~17 s in every 180, so a capture/process/capture cycle
-would spend its processing time deaf and miss transmissions outright.  IQ is
-mixed and decimated incrementally as it arrives, then decoded in overlapping
-windows so no frame can be sliced in half by a window boundary.
+would spend its processing time deaf and miss transmissions outright.
+
+Reading and decoding run on separate threads.  Decoding a window takes seconds,
+and while a single-threaded loop was doing that it was not draining the pipe --
+rtl_sdr filled the 64 kB pipe buffer and dropped everything after it.  A
+dedicated reader thread keeps the pipe empty so nothing is lost mid-decode.
+
+Timestamps come from the wall clock at the moment data is read, NOT from a
+running sample count.  A sample count is only a clock if no sample is ever
+dropped; once drops began, the derived time drifted an hour into the past and
+the dashboard faithfully reported it, which looked exactly like a dead link.
 
 Logs to SQLite (queryable, survives concurrent readers) and mirrors to CSV.
-Each frame records when it arrived, how strong it was, and whether its
-checksum verified -- which is the number that matters when comparing antennas,
-since "frames heard" and "frames heard *intact*" diverge quickly at range.
+Each frame records when it arrived, how strong it was, and whether its checksum
+verified -- the number that matters at range, since "frames heard" and "frames
+heard *intact*" diverge quickly.
 
-  ./rx_logger.py                       # defaults, logs to data/rx.db
+  ./rx_logger.py
   ./rx_logger.py --gain 40.2 --db /tmp/test.db
 """
 
 import argparse
 import csv
+import faulthandler
 import math
 import os
 import re
@@ -26,6 +35,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -79,6 +89,12 @@ CSV_COLS = ["ts_utc", "ts_unix", "text", "snr_db", "rail_snr_db",
             "offset_bit", "polarity"]
 
 
+def stamp():
+    """Local time with zone for the console log.  It used to print UTC while
+    every other tool printed local, which made a live log look an hour stale."""
+    return time.strftime("%H:%M:%S %Z")
+
+
 def parse_frame(text):
     """Pull seq/temp out of a beacon sentence and verify its checksum.
 
@@ -111,22 +127,105 @@ class Logger:
             with open(csv_path, "w", newline="") as f:
                 csv.writer(f).writerow(CSV_COLS)
 
-    def log_frame(self, row):
+    def _insert(self, table, row):
         cols = ", ".join(row)
         marks = ", ".join("?" for _ in row)
-        self.db.execute(f"INSERT INTO frames ({cols}) VALUES ({marks})",
+        self.db.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})",
                         list(row.values()))
         self.db.commit()
+
+    def log_frame(self, row):
+        self._insert("frames", row)
         if self.csv_path:
             with open(self.csv_path, "a", newline="") as f:
                 csv.writer(f).writerow([row.get(c, "") for c in CSV_COLS])
 
     def log_window(self, row):
-        cols = ", ".join(row)
-        marks = ", ".join("?" for _ in row)
-        self.db.execute(f"INSERT INTO windows ({cols}) VALUES ({marks})",
-                        list(row.values()))
-        self.db.commit()
+        self._insert("windows", row)
+
+
+class Stream:
+    """Drains rtl_sdr into a decimated buffer on its own thread.
+
+    Records the wall-clock time of the newest sample, so window timestamps are
+    anchored to real time and stay correct even when the USB stream drops data.
+    """
+
+    def __init__(self, proc, rate, decim, shift_hz, read_timeout, max_secs):
+        self.proc = proc
+        self.rate = rate
+        self.decim = decim
+        self.inc = shift_hz / rate
+        self.read_timeout = read_timeout
+        self.fs = rate / decim
+        self.cap = int(max_secs * self.fs)
+        self.lock = threading.Lock()
+        self.buf = np.zeros(0, dtype=np.complex64)
+        self.t_newest = None
+        self.n_in = 0
+        self.overrun = 0
+        self.failed = None
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        raw = b""
+        try:
+            while True:
+                ready, _, _ = select.select([self.proc.stdout], [], [],
+                                            self.read_timeout)
+                if not ready:
+                    self.failed = (f"no IQ for {self.read_timeout:.0f}s -- "
+                                   f"stream stalled (device unplugged or "
+                                   f"re-enumerated)")
+                    return
+                chunk = self.proc.stdout.read(1 << 16)
+                if not chunk:
+                    self.failed = "rtl_sdr stream ended"
+                    return
+                now = time.time()
+                raw += chunk
+                nsamp = len(raw) // 2
+                groups = nsamp // self.decim
+                if not groups:
+                    continue
+                use = groups * self.decim
+                b = np.frombuffer(raw[: 2 * use], dtype=np.uint8)
+                raw = raw[2 * use:]
+                b = b.astype(np.float32) - 127.4
+                x = (b[0::2] + 1j * b[1::2]).astype(np.complex64)
+                n = np.arange(self.n_in, self.n_in + use, dtype=np.float64)
+                x *= np.exp(-2j * np.pi *
+                            np.mod(self.inc * n, 1.0)).astype(np.complex64)
+                self.n_in += use
+                d = x.reshape(-1, self.decim).mean(axis=1)
+                with self.lock:
+                    self.buf = np.concatenate([self.buf, d])
+                    self.t_newest = now
+                    if len(self.buf) > self.cap:
+                        # Decoder has fallen behind.  Drop the oldest rather
+                        # than grow without bound, and say so -- silently
+                        # buffering is what made every timestamp progressively
+                        # more wrong before.
+                        excess = len(self.buf) - self.cap
+                        self.buf = self.buf[excess:]
+                        self.overrun += excess
+        except Exception as e:  # noqa: BLE001
+            self.failed = f"reader thread died: {type(e).__name__}: {e}"
+
+    def take(self, win_n, step_n):
+        """Return (block, wall_time_of_block_start), or None if not ready."""
+        with self.lock:
+            if self.t_newest is None or len(self.buf) < win_n:
+                return None
+            block = self.buf[:win_n].copy()
+            # The newest sample arrived at t_newest, so the start of the buffer
+            # is len(buf)/fs earlier.  Anchored to the clock, not to how many
+            # samples we have managed to consume.
+            t0 = self.t_newest - len(self.buf) / self.fs
+            self.buf = self.buf[step_n:]
+            return block, t0
 
 
 def main():
@@ -148,134 +247,110 @@ def main():
     ap.add_argument("--step", type=float, default=25.0,
                     help="seconds between windows.  window-step is the overlap; "
                          "keeping it above one whole transmission (~17 s) means "
-                         "every transmission lands complete in some window, so "
-                         "nothing is lost to a boundary.  Neighbouring windows "
-                         "still see clipped copies -- those are dropped by the "
-                         "length rule, and checksum_ok is the column to trust")
+                         "every transmission lands complete in some window")
     ap.add_argument("--squelch", type=float, default=0.25)
-    ap.add_argument("--read-timeout", type=float, default=15.0,
-                    help="exit non-zero if no IQ arrives for this long, so the "
-                         "supervisor can restart us against a fresh device")
     ap.add_argument("--match", default=DEFAULT_MATCH,
                     help="regex a line must contain to be logged, unless its "
                          "checksum already verifies")
-    ap.add_argument("--dedup-secs", type=float, default=5.0,
-                    help="same text within this window is one reception; the "
-                         "beacon's two repeats are ~8.4 s apart so they stay "
-                         "distinct")
+    ap.add_argument("--dedup-secs", type=float, default=5.0)
+    ap.add_argument("--read-timeout", type=float, default=15.0,
+                    help="treat the stream as stalled if no IQ for this long")
+    ap.add_argument("--stall-timeout", type=float, default=180.0,
+                    help="exit if no window completes for this long; catches a "
+                         "wedge anywhere in the decode path, which a "
+                         "data-arrival check cannot see")
+    ap.add_argument("--max-buffer", type=float, default=180.0,
+                    help="seconds of decimated IQ to hold before dropping the "
+                         "oldest")
     args = ap.parse_args()
 
-    global MATCH_RE
-    MATCH_RE = re.compile(args.match)
-
+    match_re = re.compile(args.match)
     sdr_center = args.center - args.tune_offset
     fs = args.rate / args.decim
     log = Logger(args.db, args.csv)
+
+    # Lets a future stall be diagnosed with `kill -USR1 <pid>` instead of
+    # guesswork: dumps a traceback of every thread to the log.
+    faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
 
     cmd = ["rtl_sdr", "-f", str(int(sdr_center)), "-s", str(int(args.rate))]
     if args.gain != "auto":
         cmd += ["-g", str(args.gain)]
     cmd += ["-"]
-    print(f"[{datetime.now(timezone.utc):%H:%M:%S}] + {' '.join(cmd)}",
-          flush=True)
+    print(f"[{stamp()}] + {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, bufsize=0)
 
     def bye(*_):
-        proc.terminate()
+        proc.kill()
         sys.exit(0)
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGINT, bye)
 
-    inc = (args.center - sdr_center) / args.rate  # mixer cycles/input sample
-    buf = b""
-    n_in = 0                 # absolute input sample index, for mixer phase
-    dec = np.zeros(0, dtype=np.complex64)
-    dec_base = 0             # absolute decimated index of dec[0]
-    t0 = time.time()         # wall clock at first sample
-    win_n = int(args.window * fs)
-    step_n = int(args.step * fs)
+    stream = Stream(proc, args.rate, args.decim, args.center - sdr_center,
+                    args.read_timeout, args.max_buffer)
+    stream.start()
+
+    # Progress watchdog.  The previous watchdog only checked that data was
+    # arriving, which cannot see a decode loop that has wedged while the reader
+    # keeps running.  This one requires a *window* to complete.
+    progress = [time.time()]
+
+    def watchdog():
+        while True:
+            time.sleep(5)
+            late = time.time() - progress[0]
+            if late > args.stall_timeout:
+                print(f"[{stamp()}] no window completed for {late:.0f}s -- "
+                      f"wedged; exiting to be restarted",
+                      file=sys.stderr, flush=True)
+                proc.kill()
+                os._exit(1)   # main thread is stuck; sys.exit would not help
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    win_n, step_n = int(args.window * fs), int(args.step * fs)
     recent = deque(maxlen=64)
     n_frames = 0
+    last_overrun = 0
 
-    read_bytes = 1 << 16
     while True:
-        # Wait with a timeout rather than blocking in read().  Exiting on EOF is
-        # not enough: when the dongle is unplugged or re-enumerates mid-stream,
-        # rtl_sdr does not exit -- it blocks in poll() on a dead handle and we
-        # block in pipe_read behind it.  Both processes stay alive, so systemd
-        # sees a healthy service and never restarts, and the logger goes deaf
-        # silently.  A stalled stream has to be treated as a failure.
-        ready, _, _ = select.select([proc.stdout], [], [], args.read_timeout)
-        if not ready:
-            print(f"no IQ for {args.read_timeout:.0f}s -- stream stalled "
-                  f"(device unplugged or re-enumerated); exiting to be "
-                  f"restarted", file=sys.stderr, flush=True)
-            proc.kill()          # release the stale device handle
-            proc.wait(timeout=5)
-            return 1
-        chunk = proc.stdout.read(read_bytes)
-        if not chunk:
-            print("rtl_sdr stream ended", file=sys.stderr, flush=True)
+        if stream.failed:
+            print(f"[{stamp()}] {stream.failed}; exiting to be restarted",
+                  file=sys.stderr, flush=True)
             proc.kill()
-            return 1  # non-zero: the supervisor restarts us
-        buf += chunk
+            return 1
 
-        # Consume only whole decimation groups so no sample is ever dropped --
-        # a slip here would shift the time axis and break bit timing.
-        nsamp = len(buf) // 2
-        groups = nsamp // args.decim
-        if groups:
-            use = groups * args.decim
-            raw = np.frombuffer(buf[: 2 * use], dtype=np.uint8)
-            buf = buf[2 * use:]
-            raw = raw.astype(np.float32) - 127.4
-            x = (raw[0::2] + 1j * raw[1::2]).astype(np.complex64)
-            n = np.arange(n_in, n_in + use, dtype=np.float64)
-            x *= np.exp(-2j * np.pi * np.mod(inc * n, 1.0)).astype(np.complex64)
-            n_in += use
-            dec = np.concatenate([dec, x.reshape(-1, args.decim).mean(axis=1)])
-
-        if len(dec) < win_n:
+        got = stream.take(win_n, step_n)
+        if got is None:
+            time.sleep(0.25)
             continue
+        block, wall0 = got
 
-        block = dec[:win_n]
-        wall0 = t0 + dec_base / fs
         t_proc = time.time()
         r = decode_capture(block, fs, args.center, args.shift, args.baud,
                            squelch_frac=args.squelch, t0=0.0, quiet=True)
+        progress[0] = time.time()
 
         rail_snr = None
         if r["rails_found"]:
             rail_snr = round(20 * math.log10(
                 max(r["eye"], 1e-12) / max(r["noise"], 1e-12)), 1)
 
-        # Gate 1: no rail clearly above the noise means the beacon simply is
-        # not transmitting right now.  Without this the framer decodes the
-        # silence between transmissions -- and it does not return nothing, it
-        # returns confident nonsense, because the squelch is computed from the
-        # window's own signal level and a signal-free window has none to
-        # measure against.
+        # No rail above the noise means the beacon simply is not transmitting;
+        # a framing decoder run over silence returns confident nonsense.
         lines = r["lines"] if r["rails_found"] else []
-
         n_new = 0
         for rel_t, text, conf in lines:
-            # Fragments shorter than a plausible frame are almost always a
-            # transmission clipped by a window boundary rather than a real
-            # partial reception.  A verified checksum overrides -- if it checks
-            # out, it is real however short.
             seq, temp, ok = parse_frame(text)
+            # Short fragments are almost always a transmission clipped by a
+            # window boundary, not a real partial reception.
             if len(text) < 20 and not ok:
                 continue
-            # Gate 2: it has to look like our beacon.  A valid checksum is
-            # proof; otherwise require a recognisable token, so that
-            # partially-corrupted frames at the edge of range still get logged
-            # (that is exactly the data worth having) while noise does not.
-            if not ok and not MATCH_RE.search(text):
+            if not ok and not match_re.search(text):
                 continue
             ts = wall0 + rel_t
-            if any(txt == text and abs(ts - tt) < args.dedup_secs
-                   for txt, tt in recent):
+            if any(t == text and abs(ts - tt) < args.dedup_secs
+                   for t, tt in recent):
                 continue
             recent.append((text, ts))
             snr = round(20 * math.log10(max(conf, 1e-12) /
@@ -298,7 +373,7 @@ def main():
             n_frames += 1
             n_new += 1
             flag = "ok " if ok else ("BAD" if ok is False else "?  ")
-            print(f"[{datetime.fromtimestamp(ts, timezone.utc):%H:%M:%S}] "
+            print(f"[{time.strftime('%H:%M:%S', time.localtime(ts))}] "
                   f"{flag} {snr:5.1f}dB  {text}", flush=True)
 
         log.log_window({
@@ -313,17 +388,16 @@ def main():
         })
 
         took = time.time() - t_proc
+        lag = time.time() - (wall0 + args.window)
+        if stream.overrun > last_overrun:
+            dropped = (stream.overrun - last_overrun) / fs
+            last_overrun = stream.overrun
+            print(f"[{stamp()}] WARNING: dropped {dropped:.1f}s of IQ -- "
+                  f"decoder behind", file=sys.stderr, flush=True)
         if n_new == 0:
-            print(f"[{datetime.now(timezone.utc):%H:%M:%S}] window "
-                  f"{args.window:.0f}s: no frames "
+            print(f"[{stamp()}] window {args.window:.0f}s: no frames "
                   f"(good={r['good']} bad={r['bad']}, {took:.1f}s cpu, "
-                  f"total logged {n_frames})", flush=True)
-        if took > args.step:
-            print(f"WARNING: decode took {took:.1f}s > step {args.step:.0f}s; "
-                  f"falling behind, raise --step", file=sys.stderr, flush=True)
-
-        dec = dec[step_n:]
-        dec_base += step_n
+                  f"lag {lag:.0f}s, total logged {n_frames})", flush=True)
 
 
 if __name__ == "__main__":

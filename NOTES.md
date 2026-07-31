@@ -733,6 +733,52 @@ a long tail that was flattering everything.
 Neighbouring overlapping windows still see clipped copies of a frame; those are
 dropped by a minimum-length rule unless their checksum verifies.
 
+## The dashboard clock drifted an hour into the past
+
+Symptom: the dashboard said "47 minutes since last packet" and kept counting,
+while the logger was demonstrably healthy — writing to the database that same
+second, printing decoded frames to its log, service `active`. Both statements
+were true at once.
+
+The logger timestamped each window as `start_time + samples_consumed / rate`.
+That is only a clock **if no sample is ever lost**. It was single-threaded, so
+while it spent 2–4 s decoding a window it was not draining the pipe; rtl_sdr
+filled the 64 kB pipe buffer and dropped the rest. Every dropped sample made
+the derived time fall further behind real time — an hour of drift after 82
+minutes of uptime. The UI was faithfully reporting a number computed wrong.
+
+Both halves are now fixed:
+
+- **A reader thread** drains the pipe continuously, so a decode no longer
+  blackouts the input. If the decoder still falls behind, the oldest data is
+  dropped against a bounded buffer and it says so, rather than silently
+  accumulating.
+- **Timestamps anchor to the wall clock** at the moment data is read. The
+  newest sample is "now"; everything else is offset backwards from it. Drops
+  can no longer corrupt time.
+
+**A derived clock needs a guarantee behind it.** `samples / rate` looks exact
+and is exact right up until something is lost, and then it degrades silently
+and monotonically — the worst possible failure shape, because it stays
+plausible.
+
+### Watchdogs have to check progress, not liveness
+
+The earlier watchdog exited if no IQ arrived for 15 s. It could not see this,
+because data was arriving fine. The current one requires a *window to complete*
+within 180 s, which catches a wedge anywhere in the decode path. `faulthandler`
+is registered on SIGUSR1 so a future stall can be diagnosed with
+`kill -USR1 <pid>` instead of guesswork.
+
+Diagnosing this one needed py-spy (`~/.pio-venv/bin/py-spy dump --pid N`) —
+worth installing before you need it.
+
+### Timestamps were UTC in one place and local in another
+
+`logger.out` printed UTC while `rx_stats.py` and `date` printed BST, so a live
+log looked exactly one hour stale. That cost real minutes twice. The console log
+now prints local time with the zone abbreviation.
+
 ## Spectral purity — read this before connecting an antenna
 
 A 1-bit DDS has no reconstruction filter, so the images at `FBIT ± f` are not
