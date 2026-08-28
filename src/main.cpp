@@ -16,6 +16,9 @@
 //
 // !! GPIO3 is the UART RX pin.  Once I2S starts, serial *input* is gone.
 //    Serial output on GPIO1/TX keeps working.
+//
+// The I2S + SLC/DMA bring-up below is derived from cnlohr's channel3
+// (MIT, (c) 2016 CNLohr) -- see THIRD-PARTY-NOTICES.md for the notice.
 
 #include <Arduino.h>
 #include <ESP8266WiFi.h>

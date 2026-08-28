@@ -19,3 +19,6 @@ __pycache__/
 
 # Receive logs live only on the Pi
 data/
+
+# Claude Code session state
+.claude/
